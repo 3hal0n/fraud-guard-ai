@@ -357,3 +357,55 @@ export async function getBillingOverview(userId: string): Promise<BillingOvervie
 export async function pingBackend(): Promise<PingResponse> {
   return request<PingResponse>("/api/v1/ping");
 }
+
+// ---------------------------------------------------------------------------
+// CoCo agent workflow — reads Snowflake tables the CoCo CLI pipeline writes
+// to (coco/sql/001_schema.sql). The pipeline itself runs through `cortex`,
+// not through this API; these are read-only views for the dashboard.
+// ---------------------------------------------------------------------------
+
+export type PipelineRunStatus = "ingesting" | "ingested" | "scored" | "decided" | "reported" | "failed";
+
+export interface PipelineRun {
+  run_id: string;
+  status: PipelineRunStatus;
+  row_count: number;
+  reject_count: number;
+  block_count: number;
+  hold_count: number;
+  clear_count: number;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface RiskBreakdownPoint {
+  run_id: string;
+  started_at: string;
+  block_count: number;
+  hold_count: number;
+  clear_count: number;
+}
+
+export interface RoiLedgerEntry {
+  run_id: string;
+  dollars_blocked: number;
+  dollars_held: number;
+  analyst_minutes_saved: number;
+  false_positive_rate: number | null;
+  reported_at: string;
+}
+
+/** GET /api/v1/agent/runs */
+export async function getAgentRuns(limit = 20): Promise<PipelineRun[]> {
+  return request<PipelineRun[]>(`/api/v1/agent/runs?limit=${limit}`);
+}
+
+/** GET /api/v1/agent/risk-breakdown */
+export async function getRiskBreakdown(limit = 20): Promise<RiskBreakdownPoint[]> {
+  return request<RiskBreakdownPoint[]>(`/api/v1/agent/risk-breakdown?limit=${limit}`);
+}
+
+/** GET /api/v1/agent/roi-ledger */
+export async function getRoiLedger(limit = 20): Promise<RoiLedgerEntry[]> {
+  return request<RoiLedgerEntry[]>(`/api/v1/agent/roi-ledger?limit=${limit}`);
+}
