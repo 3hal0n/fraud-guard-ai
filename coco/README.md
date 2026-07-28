@@ -11,6 +11,7 @@ are not required to run the pipeline itself, only to visualize its results
 ```
 coco/
   sql/001_schema.sql        # run once: Snowflake DB/schemas/tables/warehouse
+  seed/generate_seed_data.py # synthetic per-user history + fraud precedent cases
   skills/
     ingest-transaction-batch/
     reason-fraud-risk/
@@ -30,7 +31,27 @@ cortex          # first run: interactive connection wizard, then /status to veri
 Requires a Snowflake account with the `SNOWFLAKE.CORTEX_USER` role. Then run
 `coco/sql/001_schema.sql` once (via `snow sql -f coco/sql/001_schema.sql` or
 pasted into a `cortex` session) to create the database, schemas, tables,
-warehouse, stage, and the `SNOWFLAKE.ML.ANOMALY_DETECTION` model.
+warehouse, stage, and the `SNOWFLAKE.ML.ANOMALY_DETECTION` model and
+`fraud_precedent_search` Cortex Search service.
+
+**Load seed data before your first real pipeline run** — both reasoning
+lanes need it to say anything meaningful. `scripts/fraud_test.csv` alone is
+a snapshot, not the per-user time series `DETECT_ANOMALIES` needs, and
+`fraud_precedent_cases` starts empty. `coco/seed/seed_transactions.csv` and
+`coco/seed/seed_fraud_cases.csv` are already committed (deterministic output
+of `generate_seed_data.py --seed 42`) — regenerate only if you want a
+different size/shape:
+
+```bash
+python coco/seed/generate_seed_data.py --out-dir coco/seed
+```
+
+Then `PUT`/`COPY INTO` both CSVs — see the header comment in
+`generate_seed_data.py` for the exact statements — into
+`FRAUDGUARD.RAW.raw_transactions` (as `run_id = 'SEED'`) and
+`FRAUDGUARD.ANALYTICS.fraud_precedent_cases` respectively, then re-run the
+`CREATE OR REPLACE SNOWFLAKE.ML.ANOMALY_DETECTION` statement from
+`001_schema.sql` so it fits against the newly-loaded history.
 
 Install the skills into CoCo from inside a `cortex` session:
 

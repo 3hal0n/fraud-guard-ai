@@ -20,11 +20,22 @@ Input: a `run_id` from `$ingest-transaction-batch`.
      INPUT_DATA => TABLE(SELECT user_id, ts, amount FROM FRAUDGUARD.RAW.raw_transactions WHERE run_id = '<run_id>'),
      SERIES_COLNAME => 'user_id', TIMESTAMP_COLNAME => 'ts', TARGET_COLNAME => 'amount'
    )` and keep `is_anomaly` / `distance` per transaction.
-3. **Precedent lane** — if a `fraud_precedent_search` Cortex Search service
-   exists over confirmed-fraud case narratives, query it per flagged
-   transaction (merchant + amount + location context) and keep the top-3
-   nearest case ids. If the service doesn't exist yet, skip this lane and
-   say so in the rationale rather than failing the run.
+3. **Precedent lane** — this is a required lane, not optional (the service
+   and its seed data are provisioned by `coco/sql/001_schema.sql` +
+   `coco/seed/`, not created on the fly). For each transaction, query
+   `FRAUDGUARD.ANALYTICS.fraud_precedent_search` with a natural-language
+   query built from its merchant/amount/location:
+   ```sql
+   SELECT SNOWFLAKE.CORTEX.SEARCH_PREVIEW(
+     'FRAUDGUARD.ANALYTICS.fraud_precedent_search',
+     '{"query": "<merchant> <location> transaction of $<amount>", "columns": ["case_id", "narrative", "merchant", "location"], "limit": 3}'
+   );
+   ```
+   Keep the top-3 `case_id`s and their similarity scores. If the search
+   service genuinely returns nothing relevant (empty results, not an
+   error), that's a legitimate "no precedent" outcome — say so in the
+   rationale. Only skip the lane entirely (and say so) if the service call
+   itself errors, e.g. it hasn't been provisioned yet in this account.
 4. **ML lane** — reuse the existing FraudGuard scorer instead of
    reimplementing it: `POST {FRAUDGUARD_API_URL}/api/v1/analyze` per
    transaction (or `/api/v1/analyze/bulk-csv` for the whole batch), which
