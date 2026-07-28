@@ -1,6 +1,9 @@
 -- FraudGuard AI — Snowflake schema for the CoCo agent pipeline.
 -- Run once against a fresh Snowflake account/trial before installing the
--- coco/skills. Safe to re-run (CREATE ... IF NOT EXISTS throughout).
+-- coco/skills, then load coco/seed/ before the first pipeline run — the ML
+-- and Cortex Search reasoning lanes need real history/cases to be useful.
+-- Safe to re-run: tables use IF NOT EXISTS, the anomaly model and search
+-- service use OR REPLACE (their CREATE syntax doesn't support IF NOT EXISTS).
 --
 -- Naming mirrors the Postgres schema in backend/db.py: user_id here is the
 -- same string id Clerk issues and that backend/db.py's User.id stores.
@@ -84,11 +87,42 @@ CREATE TABLE IF NOT EXISTS FRAUDGUARD.ANALYTICS.transaction_risk_scores (
 -- Statistical reasoning lane: real Snowflake ML, fit per-user on amount as
 -- a time series. LABEL_COLNAME starts empty (unsupervised); backfill it
 -- once review_queue verdicts accumulate to make this supervised over time.
-CREATE SNOWFLAKE.ML.ANOMALY_DETECTION IF NOT EXISTS FRAUDGUARD_ANOMALY_MODEL(
+-- NOTE: needs real per-user history to say anything meaningful — see
+-- coco/seed/generate_seed_data.py before creating this against a fresh
+-- account, or DETECT_ANOMALIES will run against near-empty series.
+-- CREATE ... IF NOT EXISTS is not a documented option for this object type
+-- (only OR REPLACE is) — use OR REPLACE and re-run after loading new seed
+-- history rather than expecting this to no-op on a second run.
+CREATE OR REPLACE SNOWFLAKE.ML.ANOMALY_DETECTION FRAUDGUARD_ANOMALY_MODEL(
   INPUT_DATA        => TABLE(FRAUDGUARD.RAW.raw_transactions),
   SERIES_COLNAME     => 'user_id',
   TIMESTAMP_COLNAME  => 'ts',
   TARGET_COLNAME     => 'amount'
+);
+
+-- Precedent (case-based) reasoning lane: a Cortex Search service over
+-- confirmed-fraud case narratives. Seed data for this table lives in
+-- coco/seed/generate_seed_data.py — this lane is NOT optional in
+-- reason-fraud-risk/SKILL.md; load seed_fraud_cases.csv before running the
+-- pipeline for a demo.
+CREATE TABLE IF NOT EXISTS FRAUDGUARD.ANALYTICS.fraud_precedent_cases (
+  case_id       STRING,
+  narrative     STRING,   -- what happened, in plain language — this is the searched column
+  merchant      STRING,
+  amount        NUMBER(12, 2),
+  location      STRING,
+  confirmed_at  TIMESTAMP_NTZ
+);
+
+CREATE OR REPLACE CORTEX SEARCH SERVICE FRAUDGUARD.ANALYTICS.fraud_precedent_search
+  ON narrative
+  PRIMARY KEY (case_id)
+  ATTRIBUTES case_id, merchant, location
+  WAREHOUSE = FRAUDGUARD_WH
+  TARGET_LAG = '1 hour'
+AS (
+  SELECT case_id, narrative, merchant, amount, location, confirmed_at
+  FROM FRAUDGUARD.ANALYTICS.fraud_precedent_cases
 );
 
 -- ── Decide & Act ─────────────────────────────────────────────────────────
