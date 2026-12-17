@@ -2,11 +2,12 @@
 
 import { useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
+import { Frame, Heading } from "@/components/marketing/ui";
 
 const faqs = [
   {
-    q: "How does the sub-85ms latency work?",
-    a: "We operate a low-latency, edge-deployed model serving stack. Requests are routed to the nearest regional cluster and served by optimized inference runtimes and model optimizations (for example: quantization, efficient batching, and tuned I/O paths) to minimize end-to-end processing. In typical conditions for nearby regions, end-to-end inference is commonly under 85ms."
+    q: "How fast is scoring?",
+    a: "The XGBoost model is loaded once at startup and kept in memory, so there are no per-request cold loads. In our benchmark (scripts/bench_latency.py, in-process, excluding network) median server-side time including SHAP explanations is about 19 ms, with p95 around 28 ms. Real-world latency also depends on your network distance to the API.",
   },
   {
     q: "What happens if the FraudGuard API goes down?",
@@ -26,52 +27,44 @@ export default function FAQ() {
   const [openIndex, setOpenIndex] = useState<number | null>(0); // First one open by default
 
   return (
-    <section id="faq" className="py-24 bg-black border-t border-white/5 relative z-10">
-      <div className="max-w-3xl mx-auto px-4 sm:px-6">
-        <div className="text-center mb-16">
-          <div className="inline-flex items-center justify-center px-3.5 py-1 rounded-full bg-white/5 border border-white/10 mb-6">
-            <span className="text-xs font-mono tracking-widest text-cyan-400 uppercase">Technical FAQ</span>
-          </div>
-          <h2 className="text-3xl sm:text-4xl font-medium text-white tracking-tight mb-4">
-            Common Inquiries
-          </h2>
-          <p className="text-slate-500">Everything you need to know about integrating FraudGuard AI.</p>
-        </div>
-
-        <div className="space-y-4">
+    <section id="faq" className="relative z-10 scroll-mt-20 border-t border-white/[0.07] bg-black">
+      <Frame className="py-20 sm:py-28">
+        <Heading lead="Common questions." rest="Everything you need to know about integrating FraudGuard AI." />
+        <div className="mt-10 border-t border-white/[0.08] sm:mt-14">
           {faqs.map((faq, i) => {
             const isOpen = openIndex === i;
             return (
-              <div 
-                key={i} 
-                className={`group bg-[#0A0A0C] border transition-colors rounded-2xl overflow-hidden ${isOpen ? 'border-cyan-500/30' : 'border-white/5 hover:border-white/10'}`}
-              >
-                <button
-                  onClick={() => setOpenIndex(isOpen ? null : i)}
-                  className="w-full px-6 py-5 text-left text-white font-medium flex justify-between items-center select-none"
-                >
-                  {faq.q}
-                  <motion.div
-                    animate={{ rotate: isOpen ? 45 : 0 }}
-                    transition={{ duration: 0.2 }}
-                    className={`w-6 h-6 flex items-center justify-center rounded-full border ${isOpen ? 'border-cyan-500 text-cyan-400' : 'border-white/10 text-slate-500'}`}
+              <div key={faq.q} className="border-b border-white/[0.08]">
+                <h3>
+                  <button
+                    type="button"
+                    onClick={() => setOpenIndex(isOpen ? null : i)}
+                    aria-expanded={isOpen}
+                    className="group flex w-full select-none items-center justify-between gap-4 py-5 text-left text-[15px] font-medium text-white hover:text-cyan-300 sm:text-base"
                   >
-                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-                    </svg>
-                  </motion.div>
-                </button>
-                <AnimatePresence>
+                    {faq.q}
+                    <span
+                      aria-hidden
+                      className={`grid h-8 w-8 flex-shrink-0 place-items-center rounded-lg transition-transform !duration-200 ${
+                        isOpen ? "rotate-45 bg-cyan-600 text-white" : "bg-cyan-400/10 text-cyan-400"
+                      }`}
+                    >
+                      <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 5v14m7-7H5" />
+                      </svg>
+                    </span>
+                  </button>
+                </h3>
+                <AnimatePresence initial={false}>
                   {isOpen && (
                     <motion.div
                       initial={{ height: 0, opacity: 0 }}
                       animate={{ height: "auto", opacity: 1 }}
                       exit={{ height: 0, opacity: 0 }}
                       transition={{ duration: 0.3, ease: "easeInOut" }}
+                      className="overflow-hidden"
                     >
-                      <div className="px-6 pb-6 text-slate-400 text-sm leading-relaxed pt-2">
-                        {faq.a}
-                      </div>
+                      <p className="max-w-[72ch] pb-6 text-sm leading-relaxed text-slate-400">{faq.a}</p>
                     </motion.div>
                   )}
                 </AnimatePresence>
@@ -79,7 +72,7 @@ export default function FAQ() {
             );
           })}
         </div>
-      </div>
+      </Frame>
     </section>
   );
 }
