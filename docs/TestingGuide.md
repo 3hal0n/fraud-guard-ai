@@ -60,7 +60,7 @@ curl -s $API/api/v1/analyze -H "Content-Type: application/json" -d '{
 
 Expect `transaction_id`, `risk_score`, `status`, `ml_score`, `rule_hits`, `risk_factors` with real names (for example "Transaction amount", not anonymised V-columns).
 
-Customer history: send the same `customer_ref` four times within a few minutes with the same merchant. The SHAP factors should start to include velocity, and a first-time merchant should rank differently from a repeat one.
+Customer history: send the same `customer_ref` a few times in a row. The response `risk_factors` switch to history-based names such as "Time since previous transaction" once a customer has earlier payments. Small repeated payments still score 0, because the model alone does not treat four $300 payments as risky; that gap is what the Sparring `structuring` check and `velocity` rule target.
 
 Fallback: start the backend with `FRAUD_MODEL_VERSION=legacy` and repeat. The response no longer reflects the v2 features, and the app still works.
 
