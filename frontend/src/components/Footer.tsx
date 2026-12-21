@@ -12,6 +12,7 @@ export default function Footer() {
 
   const productLinks = [
     { label: "Pricing", href: "/#pricing" },
+    { label: "Technical Docs", href: "/docs" },
     { label: "API Docs", href: "/api-docs" },
     { label: "Dashboard", href: "/dashboard" },
   ];

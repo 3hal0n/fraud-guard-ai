@@ -90,6 +90,13 @@ export default function Navbar() {
               </Link>
             );
           })}
+          <Link
+            href="/docs"
+            aria-current={pathname === "/docs" ? "true" : undefined}
+            className={`whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] ${pathname === "/docs" ? "text-white" : "text-slate-400 hover:text-white"}`}
+          >
+            Docs
+          </Link>
         </nav>
 
         <div className="flex items-center justify-end gap-2 lg:flex-1">
@@ -135,6 +142,7 @@ export default function Navbar() {
             <Link onClick={() => setOpen(false)} href="/#security" className="block px-3 py-2 rounded hover:bg-white/3 transition-colors cursor-pointer">Security</Link>
             <Link onClick={() => setOpen(false)} href="/#faq" className="block px-3 py-2 rounded hover:bg-white/3 transition-colors cursor-pointer">FAQ</Link>
             <Link onClick={() => setOpen(false)} href="/#final-cta" className="block px-3 py-2 rounded hover:bg-white/3 transition-colors cursor-pointer">Get Started</Link>
+            <Link onClick={() => setOpen(false)} href="/docs" className="block px-3 py-2 rounded hover:bg-white/3 transition-colors cursor-pointer">Technical Docs</Link>
             <Link onClick={() => setOpen(false)} href="/api-docs" className="block px-3 py-2 rounded hover:bg-white/3 transition-colors cursor-pointer">API Docs</Link>
             <Link onClick={() => setOpen(false)} href="/status" className="block px-3 py-2 rounded hover:bg-white/3 transition-colors cursor-pointer">Status</Link>
             <hr className="my-2 border-white/10" />
