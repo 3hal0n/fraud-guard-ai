@@ -8,6 +8,7 @@ import { getTransactions, TransactionRecord } from "@/lib/api";
 import { motion } from "framer-motion";
 import HistoryFilter, { HistoryFilters } from "@/components/HistoryFilter";
 import Pagination from "@/components/Pagination";
+import CaseFilePanel from "@/components/CaseFilePanel";
 
 export default function HistoryPage() {
   const clerkEnabled = Boolean(process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY);
@@ -23,6 +24,7 @@ export default function HistoryPage() {
   const [appliedFilters, setAppliedFilters] = useState<HistoryFilters | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize] = useState(10);
+  const [selected, setSelected] = useState<TransactionRecord | null>(null);
 
   useEffect(() => {
     if (!user?.id) return;
@@ -116,15 +118,16 @@ export default function HistoryPage() {
                   <th className="px-6 py-5 text-xs font-semibold text-slate-500 uppercase tracking-widest">Risk Score</th>
                   <th className="px-6 py-5 text-xs font-semibold text-slate-500 uppercase tracking-widest">Status</th>
                   <th className="px-6 py-5 text-xs font-semibold text-slate-500 uppercase tracking-widest">Time</th>
+                  <th className="px-6 py-5 text-xs font-semibold text-slate-500 uppercase tracking-widest">Review</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
                 {loading ? (
-                  <tr><td colSpan={5} className="px-6 py-12 text-center text-slate-500 text-sm">Loading ledger...</td></tr>
+                  <tr><td colSpan={6} className="px-6 py-12 text-center text-slate-500 text-sm">Loading ledger...</td></tr>
                 ) : error ? (
-                  <tr><td colSpan={5} className="px-6 py-12 text-center text-red-500 text-sm">{error}</td></tr>
+                  <tr><td colSpan={6} className="px-6 py-12 text-center text-red-500 text-sm">{error}</td></tr>
                 ) : transactions.length === 0 ? (
-                  <tr><td colSpan={5} className="px-6 py-12 text-center text-slate-500 text-sm">Ledger is empty.</td></tr>
+                  <tr><td colSpan={6} className="px-6 py-12 text-center text-slate-500 text-sm">Ledger is empty.</td></tr>
                 ) : (
                   displayedTransactions.map((txn) => {
                     const riskPct = Math.round(txn.risk_score * 100);
@@ -152,6 +155,14 @@ export default function HistoryPage() {
                         <td className="px-6 py-4">
                           <span className="text-slate-400 text-xs">{txn.timestamp ? new Date(txn.timestamp).toLocaleString() : "—"}</span>
                         </td>
+                        <td className="px-6 py-4">
+                          <button
+                            onClick={() => setSelected(txn)}
+                            className="px-3 py-1.5 rounded-lg border border-white/10 text-xs text-slate-300 hover:text-white hover:bg-white/5 transition-colors"
+                          >
+                            {txn.outcome ? `Labelled ${txn.outcome}` : "Investigate"}
+                          </button>
+                        </td>
                       </tr>
                     );
                   })
@@ -174,6 +185,16 @@ export default function HistoryPage() {
             </>
           )}
         </motion.div>
+        {selected && user?.id && (
+          <CaseFilePanel
+            userId={user.id}
+            txn={selected}
+            onClose={() => setSelected(null)}
+            onLabelled={(label) =>
+              { setTransactions((prev) => prev.map((t) => (t.id === selected.id ? { ...t, outcome: label } : t))); setSelected({ ...selected, outcome: label }); }
+            }
+          />
+        )}
         <HistoryFilter
           open={showFilter}
           onClose={() => setShowFilter(false)}
