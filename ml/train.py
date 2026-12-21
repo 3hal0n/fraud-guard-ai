@@ -55,6 +55,18 @@ def recall_at_review_rate(y, p, rate=0.01):
     return float(y[top].sum() / max(1, y.sum()))
 
 
+def legacy_scores(te: pd.DataFrame, idx: np.ndarray) -> np.ndarray:
+    """Score rows with the CURRENT production pipeline: max(ML on hashed features, keyword rules)."""
+    import predict
+
+    predict.load_models()
+    out = []
+    for r in te.iloc[idx].itertuples(index=False):
+        loc = f"{r.city}, {r.state}"
+        out.append(predict.predict_fraud_detail(float(r.amt), str(r.merchant), loc, str(r.ts))["risk_score"] / 100.0)
+    return np.array(out)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--train", required=True)
@@ -80,9 +92,24 @@ def main():
     iso = IsotonicRegression(out_of_bounds="clip").fit(model.predict_proba(Xc)[:, 1], yc)
     pt = iso.predict(model.predict_proba(Xt)[:, 1])
 
+    # Head-to-head on the SAME random test sample (legacy scoring is slow per row).
+    rng = np.random.RandomState(0)
+    idx = np.sort(rng.choice(len(yt), size=min(60000, len(yt)), replace=False))
+    pl = legacy_scores(te, idx)
     metrics = {
-        "pr_auc": float(average_precision_score(yt, pt)),
-        "recall_at_1pct_review": recall_at_review_rate(yt, pt, 0.01),
+        "v2": {
+            "pr_auc": float(average_precision_score(yt[idx], pt[idx])),
+            "recall_at_1pct_review": recall_at_review_rate(yt[idx], pt[idx], 0.01),
+        },
+        "legacy": {
+            "pr_auc": float(average_precision_score(yt[idx], pl)),
+            "recall_at_1pct_review": recall_at_review_rate(yt[idx], pl, 0.01),
+        },
+        "v2_full_test": {
+            "pr_auc": float(average_precision_score(yt, pt)),
+            "recall_at_1pct_review": recall_at_review_rate(yt, pt, 0.01),
+        },
+        "compare_rows": int(len(idx)), "compare_fraud": int(yt[idx].sum()),
         "test_rows": int(len(yt)), "test_fraud": int(yt.sum()),
         "note": "Sparkov is simulated; not a real-world catch-rate claim.",
     }
