@@ -14,4 +14,3 @@ httpx
 python-multipart
 stripe
 shap
-snowflake-connector-python

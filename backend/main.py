@@ -5,7 +5,6 @@ from pydantic import BaseModel, Field
 from predict import predict_fraud, predict_fraud_detail, load_models
 from app.services.explainer import build_prediction_input, get_prediction_explanation
 from app.services.agent_commerce import Initiator, evaluate as evaluate_initiator
-from app.services.snowflake_client import query as sf_query, SnowflakeNotConfigured
 import uuid
 import os
 import csv
@@ -83,17 +82,6 @@ class RulesEngineSettingsUpdateRequest(BaseModel):
     block_on_location_mismatch: bool = False
     location_mismatch_min_score: int = Field(default=85, ge=1, le=100)
 
-
-class AgentAlertPayload(BaseModel):
-    """Posted by the CoCo `decide-and-act` skill (see coco/skills/decide-and-act)."""
-    run_id: str
-    action: Literal["block", "hold_summary"]
-    txn_id: str | None = None
-    user_id: str | None = None
-    amount: float | None = None
-    rationale: str | None = None
-    count: int | None = None
-    dollars: float | None = None
 
 # ---------------------------------------------------------------------------
 # Lifespan: load ML models + start background jobs once at startup
@@ -1435,117 +1423,3 @@ async def analyze_bulk_csv(user_id: str = Form(...), file: UploadFile = File(...
             db.close()
         except Exception:
             pass
-
-
-# ---------------------------------------------------------------------------
-# Agent workflow endpoints — read Snowflake tables the CoCo CLI pipeline
-# writes to (coco/sql/001_schema.sql) and relay alerts on its behalf.
-# The pipeline itself runs entirely through `cortex`, not through this
-# backend; these routes exist for the dashboard and for
-# coco/skills/decide-and-act/scripts/send_alert.py.
-# ---------------------------------------------------------------------------
-
-async def _dispatch_agent_alert(payload: AgentAlertPayload):
-    """Best-effort fan-out to Slack via an incoming webhook, if configured.
-    Never raises — a failed notification must not fail the pipeline step
-    that triggered it."""
-    webhook_url = os.environ.get("SLACK_WEBHOOK_URL")
-    if payload.action == "block":
-        text = (
-            f":rotating_light: *Auto-blocked* txn `{payload.txn_id}` "
-            f"(user `{payload.user_id}`, ${payload.amount}) — run `{payload.run_id}`\n"
-            f"{payload.rationale or ''}"
-        )
-    else:
-        text = (
-            f":mag: {payload.count} transaction(s) held for review "
-            f"(${payload.dollars}) — run `{payload.run_id}`"
-        )
-
-    logger.info("agent_alert[%s]: %s", payload.action, text)
-    if not webhook_url:
-        return
-
-    try:
-        import httpx
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            await client.post(webhook_url, json={"text": text})
-    except Exception as exc:
-        logger.warning("Failed to deliver agent alert to Slack: %s", exc)
-
-
-@app.post("/api/v1/agent/alert")
-async def agent_alert(payload: AgentAlertPayload):
-    """Called by the CoCo decide-and-act skill for auto-block / hold-summary events."""
-    await _dispatch_agent_alert(payload)
-    return {"received": True, "action": payload.action, "run_id": payload.run_id}
-
-
-@app.get("/api/v1/agent/runs")
-async def agent_runs(limit: int = 20):
-    """Recent CoCo pipeline runs, for the agent-workflow dashboard timeline."""
-    try:
-        rows = sf_query(
-            """
-            SELECT run_id, status, row_count, reject_count,
-                   block_count, hold_count, clear_count,
-                   started_at, finished_at
-            FROM FRAUDGUARD.ANALYTICS.pipeline_runs
-            ORDER BY started_at DESC
-            LIMIT %s
-            """,
-            (min(max(limit, 1), 100),),
-        )
-        return rows
-    except SnowflakeNotConfigured as exc:
-        logger.warning("agent_runs: Snowflake not configured: %s", exc)
-        return []
-    except Exception as exc:
-        logger.warning("agent_runs: Snowflake query failed: %s", exc)
-        return []
-
-
-@app.get("/api/v1/agent/risk-breakdown")
-async def agent_risk_breakdown(limit: int = 20):
-    """Block/hold/clear counts per run, for the dashboard breakdown chart."""
-    try:
-        rows = sf_query(
-            """
-            SELECT run_id, started_at, block_count, hold_count, clear_count
-            FROM FRAUDGUARD.ANALYTICS.pipeline_runs
-            WHERE status IN ('decided', 'reported')
-            ORDER BY started_at DESC
-            LIMIT %s
-            """,
-            (min(max(limit, 1), 100),),
-        )
-        return list(reversed(rows))
-    except SnowflakeNotConfigured as exc:
-        logger.warning("agent_risk_breakdown: Snowflake not configured: %s", exc)
-        return []
-    except Exception as exc:
-        logger.warning("agent_risk_breakdown: Snowflake query failed: %s", exc)
-        return []
-
-
-@app.get("/api/v1/agent/roi-ledger")
-async def agent_roi_ledger(limit: int = 20):
-    """ROI ledger entries written by the report-impact skill."""
-    try:
-        rows = sf_query(
-            """
-            SELECT run_id, dollars_blocked, dollars_held,
-                   analyst_minutes_saved, false_positive_rate, reported_at
-            FROM FRAUDGUARD.ANALYTICS.roi_ledger
-            ORDER BY reported_at ASC
-            LIMIT %s
-            """,
-            (min(max(limit, 1), 100),),
-        )
-        return rows
-    except SnowflakeNotConfigured as exc:
-        logger.warning("agent_roi_ledger: Snowflake not configured: %s", exc)
-        return []
-    except Exception as exc:
-        logger.warning("agent_roi_ledger: Snowflake query failed: %s", exc)
-        return []
