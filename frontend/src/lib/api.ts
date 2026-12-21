@@ -21,12 +21,25 @@ export interface AnalyzeRequest {
   time?: string;
   user_id?: string;
   customer_ref?: string;
+  /** Set when an AI agent made the payment on a person's behalf. */
+  initiator?: AgentInitiator;
+}
+
+export interface AgentInitiator {
+  type: "human" | "agent";
+  agent_id?: string;
+  mandate_limit?: number;
+  mandate_merchants?: string[];
+  /** ISO datetime */
+  mandate_expires?: string;
 }
 
 export interface AnalyzeResponse {
   transaction_id?: string | null;
   ml_score?: number | null;
   rule_hits?: string[];
+  shadow_rule_hits?: string[];
+  mandate_flags?: string[];
   risk_score: number;
   status: "APPROVED" | "PENDING_REVIEW" | "BLOCK_TRANSACTION";
   applied_rules?: RulesEngineSettings;
