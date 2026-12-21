@@ -1,6 +1,6 @@
 # Agentic AI for FraudGuard: analysis, research and implementation plan
 
-Status: proposal. Nothing in this document is implemented yet.
+Status: phases 0 and 2 implemented (December 2026): scaler fix, parity test, rule hits, outcomes, Groq-backed Investigator with case-file UI. Phase 1 feature builder and `ml/train.py` exist but the v2 model is not trained or served yet (needs the Sparkov CSV). Phases 3-4 not started.
 Written December 2026 against commit `d468678`.
 
 ## TL;DR
