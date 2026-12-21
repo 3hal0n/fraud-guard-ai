@@ -1,6 +1,6 @@
 # Agentic AI for FraudGuard: analysis, research and implementation plan
 
-Status: phases 0 and 2 implemented (December 2026): scaler fix, parity test, rule hits, outcomes, Groq-backed Investigator with case-file UI. Phase 1 feature builder and `ml/train.py` exist but the v2 model is not trained or served yet (needs the Sparkov CSV). Phases 3-4 not started.
+Status: phases 0-4 implemented (December 2026). Phase 1: v2 model trained and served (beats legacy on the head-to-head, see `docs/MODEL_CARD.md`). Phase 2: Groq-backed Investigator. Phase 3: Sparring Loop with a deterministic attacker library plus optional LLM variants, referee, DSL-constrained defender, backtest and approve/shadow/reject UI. Phase 4: `initiator` mandate checks. Known gaps: no scheduled nightly run (run it from the Sparring page), no per-tenant regression suite beyond `tests/test_sparring.py`, no pgvector similar-case tool.
 Written December 2026 against commit `d468678`.
 
 ## TL;DR
