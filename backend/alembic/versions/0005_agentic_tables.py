@@ -34,6 +34,8 @@ def upgrade():
         sa.Column("merchant", sa.String(), nullable=True),
         sa.Column("category", sa.String(), nullable=True),
         sa.Column("customer_ref", sa.String(), nullable=True),
+        sa.Column("initiator_type", sa.String(), nullable=True),
+        sa.Column("agent_id", sa.String(), nullable=True),
         sa.Column("txn_time", sa.String(), nullable=True),
         sa.Column("ml_score", sa.Integer(), nullable=True),
         sa.Column("rule_hits", sa.Text(), nullable=True),
@@ -44,6 +46,7 @@ def upgrade():
         schema=schema,
     )
     op.create_index("ix_transaction_details_customer_ref", "transaction_details", ["customer_ref"], schema=schema)
+    op.create_index("ix_transaction_details_agent_id", "transaction_details", ["agent_id"], schema=schema)
 
     op.create_table(
         "outcomes",
@@ -79,5 +82,6 @@ def downgrade():
     op.drop_index("ix_case_files_user_id", table_name="case_files", schema=schema)
     op.drop_table("case_files", schema=schema)
     op.drop_table("outcomes", schema=schema)
+    op.drop_index("ix_transaction_details_agent_id", table_name="transaction_details", schema=schema)
     op.drop_index("ix_transaction_details_customer_ref", table_name="transaction_details", schema=schema)
     op.drop_table("transaction_details", schema=schema)

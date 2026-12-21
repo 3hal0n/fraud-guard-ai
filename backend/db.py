@@ -164,6 +164,8 @@ class TransactionDetail(Base):
     merchant = Column(String, nullable=True)
     category = Column(String, nullable=True)
     customer_ref = Column(String, nullable=True, index=True)
+    initiator_type = Column(String, nullable=True)
+    agent_id = Column(String, nullable=True, index=True)
     txn_time = Column(String, nullable=True)
     ml_score = Column(Integer, nullable=True)
     rule_hits = Column(Text, nullable=True)  # JSON list
@@ -551,6 +553,8 @@ def save_transaction_detail(
     ml_score: int | None,
     rule_hits: list[str] | None,
     status: str | None,
+    initiator_type: str | None = None,
+    agent_id: str | None = None,
 ):
     import json as _json
     row = TransactionDetail(
@@ -558,6 +562,8 @@ def save_transaction_detail(
         merchant=merchant,
         category=category,
         customer_ref=customer_ref,
+        initiator_type=initiator_type,
+        agent_id=agent_id,
         txn_time=txn_time,
         ml_score=ml_score,
         rule_hits=_json.dumps(rule_hits or []),
@@ -700,3 +706,22 @@ def decide_rule_proposal(db, user_id: str, proposal_id: int, status: str):
     db.add(row)
     db.commit()
     return row
+
+
+def count_agent_customers_last_hour(db, user_id: str, agent_id: str) -> int:
+    """Distinct customers this agent has transacted for within the last hour (this tenant)."""
+    from datetime import timedelta
+
+    cutoff = datetime.utcnow() - timedelta(hours=1)
+    rows = (
+        db.query(TransactionDetail.customer_ref)
+        .join(Transaction, Transaction.id == TransactionDetail.tx_id)
+        .filter(
+            Transaction.user_id == user_id,
+            TransactionDetail.agent_id == agent_id,
+            Transaction.created_at >= cutoff,
+        )
+        .distinct()
+        .all()
+    )
+    return len([r for r in rows if r[0]])
