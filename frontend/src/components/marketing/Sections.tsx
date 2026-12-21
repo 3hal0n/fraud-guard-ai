@@ -16,7 +16,7 @@ const reveal = {
 
 const section = "border-t border-white/[0.07] bg-black";
 
-const stack = ["Next.js", "FastAPI", "XGBoost", "SHAP", "PostgreSQL", "Stripe", "Snowflake"];
+const stack = ["Next.js", "FastAPI", "XGBoost", "SHAP", "PostgreSQL", "Stripe", "Groq"];
 
 export function StackStrip() {
   return (
