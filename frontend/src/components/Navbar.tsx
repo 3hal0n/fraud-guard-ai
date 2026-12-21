@@ -47,7 +47,7 @@ export default function Navbar() {
     return () => observer.disconnect();
   }, [pathname]);
 
-  if (pathname.startsWith("/dashboard")) return null;
+  if (pathname.startsWith("/dashboard") || pathname === "/login" || pathname === "/signup") return null;
 
   const signedOutButtons = (
     <div className="hidden lg:flex items-center gap-1">
