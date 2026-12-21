@@ -1,8 +1,8 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, UploadFile, File, Header, Form, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile, File, Header, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from predict import predict_fraud, load_models
+from predict import predict_fraud, predict_fraud_detail, load_models
 from app.services.explainer import build_prediction_input, get_prediction_explanation
 from app.services.snowflake_client import query as sf_query, SnowflakeNotConfigured
 import uuid
@@ -19,6 +19,14 @@ from db import (
     get_user_telemetry_counts,
     increment_usage,
     save_transaction,
+    save_transaction_detail,
+    get_transaction_for_user,
+    get_transaction_detail,
+    set_outcome,
+    get_outcome,
+    get_case_file,
+    upsert_case_file,
+    count_case_files_today,
     get_transaction_locations,
     save_or_update_payment,
     get_payment_history,
@@ -50,6 +58,7 @@ class TransactionRequest(BaseModel):
     location: str | None = None
     time: str | None = None          # e.g. "2026-02-26 13:13"
     user_id: str | None = None
+    customer_ref: str | None = None  # integrator-supplied hashed customer id
 
 
 class CheckoutSessionRequest(BaseModel):
@@ -724,6 +733,17 @@ async def get_transactions(user_id: str, limit: int = 20):
             .all()
         )
         location_map = get_transaction_locations(db, [str(t.id) for t in txns])
+        decision_map: dict[str, str | None] = {}
+        outcome_map: dict[str, str] = {}
+        try:
+            for t in txns:
+                d = get_transaction_detail(db, str(t.id))
+                decision_map[str(t.id)] = d.status if d else None
+                o = get_outcome(db, str(t.id))
+                if o:
+                    outcome_map[str(t.id)] = o.label
+        except Exception as extra_exc:
+            logger.warning("get_transactions extras unavailable: %s", extra_exc)
 
         return [
             {
@@ -733,6 +753,8 @@ async def get_transactions(user_id: str, limit: int = 20):
                 "status": "risk" if float(t.risk_score) >= 0.50 else "safe",
                 "timestamp": t.created_at.isoformat() if t.created_at else None,
                 "location": location_map.get(str(t.id)),
+                "decision": decision_map.get(str(t.id)),
+                "outcome": outcome_map.get(str(t.id)),
             }
             for t in txns
         ]
@@ -744,6 +766,105 @@ async def get_transactions(user_id: str, limit: int = 20):
             db.close()
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Agentic AI: outcomes + Investigator (docs/AgenticAI.md, phases 1-2)
+# ---------------------------------------------------------------------------
+
+class OutcomeRequest(BaseModel):
+    user_id: str
+    label: Literal["fraud", "legit"]
+
+
+def _investigations_per_day() -> int:
+    try:
+        return int(os.environ.get("INVESTIGATIONS_PER_DAY", "20"))
+    except ValueError:
+        return 20
+
+
+def _serialize_case_file(row) -> dict:
+    import json as _json
+
+    if row is None:
+        return {"status": "none", "case_file": None}
+    body = None
+    if row.body:
+        try:
+            body = _json.loads(row.body)
+        except ValueError:
+            body = None
+    return {
+        "status": row.status,
+        "recommendation": row.recommendation,
+        "case_file": body,
+        "model": row.model,
+        "error": row.error,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+@app.post("/api/v1/transactions/{tx_id}/outcome")
+async def record_outcome(tx_id: str, payload: OutcomeRequest):
+    """Record whether a transaction turned out to be fraud (training signal)."""
+    db = SessionLocal()
+    try:
+        if get_transaction_for_user(db, tx_id, payload.user_id) is None:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        set_outcome(db, tx_id, payload.label)
+        return {"tx_id": tx_id, "label": payload.label}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("record_outcome failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Failed to record outcome")
+    finally:
+        db.close()
+
+
+@app.post("/api/v1/transactions/{tx_id}/investigate", status_code=202)
+async def investigate(tx_id: str, user_id: str, background_tasks: BackgroundTasks):
+    """Queue an Investigator run for a held transaction. Advisory only."""
+    from app.services import investigator
+
+    if not investigator.is_configured():
+        raise HTTPException(status_code=503, detail="Investigator is not configured (GROQ_API_KEY)")
+    db = SessionLocal()
+    try:
+        if get_transaction_for_user(db, tx_id, user_id) is None:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        existing = get_case_file(db, tx_id)
+        if existing is not None and existing.status == "pending":
+            return {"status": "pending"}
+        if existing is None and count_case_files_today(db, user_id) >= _investigations_per_day():
+            raise HTTPException(status_code=429, detail="Daily investigation limit reached")
+        upsert_case_file(db, tx_id, user_id, status="pending", error=None)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("investigate enqueue failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Failed to start investigation")
+    finally:
+        db.close()
+
+    background_tasks.add_task(investigator.investigate_transaction, SessionLocal, tx_id, user_id)
+    return {"status": "pending"}
+
+
+@app.get("/api/v1/transactions/{tx_id}/case-file")
+async def get_transaction_case_file(tx_id: str, user_id: str):
+    """Return the Investigator case file, or an empty state on any error."""
+    db = SessionLocal()
+    try:
+        if get_transaction_for_user(db, tx_id, user_id) is None:
+            return {"status": "none", "case_file": None}
+        return _serialize_case_file(get_case_file(db, tx_id))
+    except Exception as exc:
+        logger.warning("get_case_file error for %s: %s", tx_id, exc)
+        return {"status": "none", "case_file": None}
+    finally:
+        db.close()
 
 
 @app.get("/api/v1/telemetry/{user_id}")
@@ -943,12 +1064,13 @@ async def analyze(
                 db_ok = False
 
         # ── Inference ───────────────────────────────────────────────────────
-        score, is_fraud = predict_fraud(
+        detail = predict_fraud_detail(
             amount=transaction.amount,
             merchant=transaction.merchant,
             location=transaction.location or "",
             time_str=transaction.time or "",
         )
+        score, is_fraud = detail["risk_score"], detail["is_fraud"]
 
         rules = _default_rules_engine_settings()
         if user and (user.plan or "FREE").upper() == "PRO":
@@ -959,6 +1081,7 @@ async def analyze(
                 logger.warning("Failed to load rules engine settings; using defaults: %s", rules_exc)
 
         # ── Persist (best-effort; failure must not mask the result) ─────────
+        tx_id = None
         if db_ok:
             try:
                 tx_id = str(uuid.uuid4())
@@ -990,13 +1113,33 @@ async def analyze(
 
         status = _status_from_rules(int(score), rules, risk_factors)
 
+        if db_ok and tx_id:
+            try:
+                save_transaction_detail(
+                    db,
+                    tx_id,
+                    transaction.merchant,
+                    transaction.category,
+                    transaction.customer_ref,
+                    transaction.time,
+                    detail["ml_score"],
+                    detail["rule_hits"],
+                    status,
+                )
+            except Exception as detail_exc:
+                db.rollback()
+                logger.warning("Failed to persist transaction detail: %s", detail_exc)
+
         return {
+            "transaction_id": tx_id,
             "risk_score": int(score),
             "is_fraud": is_fraud,
             "status": status,
             "db_available": db_ok,
             "applied_rules": rules,
             "risk_factors": risk_factors,
+            "ml_score": detail["ml_score"],
+            "rule_hits": detail["rule_hits"],
         }
     except HTTPException:
         raise
