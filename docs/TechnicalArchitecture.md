@@ -1,3 +1,5 @@
+> **Historical planning document.** This was the original backend plan and its directory layout no longer matches the repo (for example the single-file `backend/main.py` router and `backend/db.py`). The current design is in `docs/architecture.md`; agent features are in `docs/AgenticAI.md`.
+
 ## 1. High-Level Architecture
 We will use a Service-Oriented Architecture (SOA) approach within a modular monolith. This keeps the codebase simple (easy to deploy on Render) but structured enough to scale or split later.
 
