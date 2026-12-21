@@ -20,9 +20,13 @@ export interface AnalyzeRequest {
   location?: string;
   time?: string;
   user_id?: string;
+  customer_ref?: string;
 }
 
 export interface AnalyzeResponse {
+  transaction_id?: string | null;
+  ml_score?: number | null;
+  rule_hits?: string[];
   risk_score: number;
   status: "APPROVED" | "PENDING_REVIEW" | "BLOCK_TRANSACTION";
   applied_rules?: RulesEngineSettings;
@@ -190,6 +194,8 @@ export interface TransactionRecord {
   status: "risk" | "safe";
   timestamp: string | null;
   location?: string | null;
+  decision?: "APPROVED" | "PENDING_REVIEW" | "BLOCK_TRANSACTION" | null;
+  outcome?: "fraud" | "legit" | null;
 }
 
 /** GET /api/v1/transactions/:id */
@@ -408,4 +414,56 @@ export async function getRiskBreakdown(limit = 20): Promise<RiskBreakdownPoint[]
 /** GET /api/v1/agent/roi-ledger */
 export async function getRoiLedger(limit = 20): Promise<RoiLedgerEntry[]> {
   return request<RoiLedgerEntry[]>(`/api/v1/agent/roi-ledger?limit=${limit}`);
+}
+
+
+// ── Investigator (agentic case files) ────────────────────────────────────────
+
+export interface CaseFileEvidence {
+  claim: string;
+  tool: string;
+  call_id: string;
+}
+
+export interface CaseFileBody {
+  recommendation: "approve" | "review" | "block";
+  summary: string;
+  evidence: CaseFileEvidence[];
+  against: string[];
+  would_change_my_mind: string;
+}
+
+export interface CaseFileResponse {
+  status: "none" | "pending" | "ready" | "failed";
+  recommendation?: "approve" | "review" | "block" | null;
+  case_file: CaseFileBody | null;
+  model?: string | null;
+  error?: string | null;
+}
+
+/** POST /api/v1/transactions/:id/investigate (queues an advisory investigation) */
+export async function investigateTransaction(userId: string, txId: string): Promise<{ status: string }> {
+  return request<{ status: string }>(
+    `/api/v1/transactions/${txId}/investigate?user_id=${encodeURIComponent(userId)}`,
+    { method: "POST" }
+  );
+}
+
+/** GET /api/v1/transactions/:id/case-file */
+export async function getCaseFile(userId: string, txId: string): Promise<CaseFileResponse> {
+  return request<CaseFileResponse>(
+    `/api/v1/transactions/${txId}/case-file?user_id=${encodeURIComponent(userId)}`
+  );
+}
+
+/** POST /api/v1/transactions/:id/outcome (analyst label: was this fraud?) */
+export async function recordOutcome(
+  userId: string,
+  txId: string,
+  label: "fraud" | "legit"
+): Promise<{ tx_id: string; label: string }> {
+  return request<{ tx_id: string; label: string }>(`/api/v1/transactions/${txId}/outcome`, {
+    method: "POST",
+    body: JSON.stringify({ user_id: userId, label }),
+  });
 }
