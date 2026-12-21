@@ -72,6 +72,7 @@ def main():
     ap.add_argument("--train", required=True)
     ap.add_argument("--test", required=True)
     ap.add_argument("--max-rows", type=int, default=None)
+    ap.add_argument("--gate", action="store_true", help="fail if the new model reopens a closed Sparring hole")
     a = ap.parse_args()
 
     tr, te = load(a.train, a.max_rows), load(a.test, None)
@@ -119,6 +120,17 @@ def main():
     (out / "categories.json").write_text(json.dumps(codes))
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2))
     print(json.dumps(metrics, indent=2))
+
+    if a.gate:
+        import predict
+        from app.sparring.regression import reopened_holes
+
+        predict.load_models()
+        reopened = reopened_holes()
+        if reopened:
+            print(f"GATE FAILED: closed holes reopened: {reopened}")
+            sys.exit(1)
+        print("GATE OK: no closed Sparring holes reopened")
 
 
 if __name__ == "__main__":
