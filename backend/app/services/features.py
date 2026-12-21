@@ -90,5 +90,16 @@ def build_features(txn: dict, history: list[dict] | None = None) -> dict[str, fl
     return out
 
 
+def parse_ts(value: str | None, fallback: datetime | None = None) -> datetime:
+    """Parse the API's free-form time string; fall back to `fallback` or now (UTC, naive)."""
+    if value:
+        text = value.strip()
+        try:
+            return datetime.fromisoformat(text).replace(tzinfo=None)
+        except ValueError:
+            pass
+    return fallback or datetime.utcnow()
+
+
 def to_row(features: dict[str, float]) -> list[float]:
     return [features[name] for name in FEATURE_NAMES]
