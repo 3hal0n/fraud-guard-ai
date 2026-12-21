@@ -28,6 +28,9 @@ from db import (
     get_case_file,
     upsert_case_file,
     count_case_files_today,
+    list_holes,
+    list_rule_proposals,
+    decide_rule_proposal,
     get_transaction_locations,
     save_or_update_payment,
     get_payment_history,
@@ -868,6 +871,93 @@ async def get_transaction_case_file(tx_id: str, user_id: str):
         db.close()
 
 
+# ---------------------------------------------------------------------------
+# Sparring Loop (docs/AgenticAI.md, tier 3): PRO-only, human-approved rules
+# ---------------------------------------------------------------------------
+
+class ProposalDecisionRequest(BaseModel):
+    user_id: str
+    decision: Literal["approve", "reject", "shadow"]
+
+
+def _require_pro(db, user_id: str):
+    user = get_user(db, user_id)
+    if user is None or (user.plan or "FREE").upper() != "PRO":
+        raise HTTPException(status_code=403, detail="Sparring Loop requires the PRO plan")
+    return user
+
+
+@app.post("/api/v1/sparring/run")
+def run_sparring_loop(user_id: str):
+    """Attack this tenant's own configuration, then propose backtested fixes. Sync: runs in the threadpool."""
+    from app.sparring.engine import run_sparring
+
+    db = SessionLocal()
+    try:
+        _require_pro(db, user_id)
+        review = _default_rules_engine_settings()["review_threshold"]
+        try:
+            review = int(_serialize_rules_engine_settings(get_or_create_rules_engine_settings(db, user_id))["review_threshold"])
+        except Exception as rules_exc:
+            logger.warning("Sparring using default review threshold: %s", rules_exc)
+        return run_sparring(db, user_id, review_threshold=review)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Sparring run failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Sparring run failed")
+    finally:
+        db.close()
+
+
+@app.get("/api/v1/sparring/{user_id}")
+async def get_sparring_state(user_id: str):
+    import json as _json
+
+    db = SessionLocal()
+    try:
+        holes = [
+            {
+                "id": h.id, "key": h.key, "title": h.title, "attempts": h.attempts,
+                "bypasses": h.bypasses, "exposure": float(h.exposure),
+                "example": _json.loads(h.example) if h.example else None,
+            }
+            for h in list_holes(db, user_id)
+        ]
+        proposals = [
+            {
+                "id": p.id, "hole_key": p.hole_key, "description": p.description, "status": p.status,
+                "rule": _json.loads(p.rule), "backtest": _json.loads(p.backtest) if p.backtest else None,
+            }
+            for p in list_rule_proposals(db, user_id)
+        ]
+        return {"holes": holes, "proposals": proposals}
+    except Exception as exc:
+        logger.warning("get_sparring_state error for %s: %s", user_id, exc)
+        return {"holes": [], "proposals": []}
+    finally:
+        db.close()
+
+
+@app.post("/api/v1/sparring/proposals/{proposal_id}/decision")
+async def decide_sparring_proposal(proposal_id: int, payload: ProposalDecisionRequest):
+    db = SessionLocal()
+    try:
+        _require_pro(db, payload.user_id)
+        status = {"approve": "approved", "reject": "rejected", "shadow": "shadow"}[payload.decision]
+        row = decide_rule_proposal(db, payload.user_id, proposal_id, status)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Proposal not found")
+        return {"id": row.id, "status": row.status}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("decide proposal failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Failed to record decision")
+    finally:
+        db.close()
+
+
 @app.get("/api/v1/telemetry/{user_id}")
 async def get_telemetry(user_id: str):
     """Return telemetry counters sourced from the transactions table."""
@@ -1083,6 +1173,32 @@ async def analyze(
         )
         score, is_fraud = detail["risk_score"], detail["is_fraud"]
 
+        shadow_hits: list[str] = []
+        if db_ok and user_id:
+            try:
+                from app.sparring import rules_dsl
+                import json as _json
+                import predict as _predict
+                from app.services.features import parse_ts
+
+                live, shadow = [], []
+                for prop in list_rule_proposals(db, user_id, statuses=("approved", "shadow")):
+                    (live if prop.status == "approved" else shadow).append(rules_dsl.parse_rule(_json.loads(prop.rule)))
+                if live or shadow:
+                    kw = dict(
+                        amount=transaction.amount, merchant=transaction.merchant,
+                        location=transaction.location or "", ts=parse_ts(transaction.time),
+                        history=history, heuristic_fn=_predict._heuristic_score,
+                    )
+                    floor, live_hits = rules_dsl.apply_rules(live, **kw)
+                    _, shadow_hits = rules_dsl.apply_rules(shadow, **kw)
+                    if floor > score:
+                        score = floor
+                        is_fraud = score >= 50
+                    detail["rule_hits"] = list(detail["rule_hits"]) + live_hits
+            except Exception as rule_exc:
+                logger.warning("Tenant rules skipped: %s", rule_exc)
+
         rules = _default_rules_engine_settings()
         if user and (user.plan or "FREE").upper() == "PRO":
             try:
@@ -1153,6 +1269,7 @@ async def analyze(
             "risk_factors": risk_factors,
             "ml_score": detail["ml_score"],
             "rule_hits": detail["rule_hits"],
+            "shadow_rule_hits": shadow_hits,
         }
     except HTTPException:
         raise
