@@ -206,6 +206,36 @@ class CaseFile(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 
+class Hole(Base):
+    """A reproducible bypass found by the Sparring Loop referee."""
+    __tablename__ = "holes"
+    __table_args__ = {"schema": DB_SCHEMA} if DB_SCHEMA else {}
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(String, nullable=False, index=True)
+    key = Column(String, nullable=False)
+    title = Column(String, nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    bypasses = Column(Integer, nullable=False, default=0)
+    exposure = Column(Numeric(14, 2), nullable=False, default=0)
+    example = Column(Text, nullable=True)  # JSON list of steps
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class RuleProposal(Base):
+    """A defender-proposed rule awaiting (or past) human approval."""
+    __tablename__ = "rule_proposals"
+    __table_args__ = {"schema": DB_SCHEMA} if DB_SCHEMA else {}
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(String, nullable=False, index=True)
+    hole_key = Column(String, nullable=False)
+    rule = Column(Text, nullable=False)  # JSON, validated by rules_dsl
+    description = Column(String, nullable=False)
+    backtest = Column(Text, nullable=True)  # JSON
+    status = Column(String, nullable=False, default="proposed", index=True)  # proposed|approved|shadow|rejected
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    decided_at = Column(DateTime(timezone=True), nullable=True)
+
+
 def create_tables():
     if engine is None:
         return
@@ -619,3 +649,54 @@ def get_customer_history_rows(
             "category": detail.category if detail else None,
         })
     return out
+
+
+# ---------------------------------------------------------------------------
+# Sparring Loop
+# ---------------------------------------------------------------------------
+
+def replace_sparring_results(db, user_id: str, holes: list[dict], proposals: list[dict]):
+    """Replace this tenant's open holes and undecided proposals with a fresh run."""
+    import json as _json
+
+    db.query(Hole).filter(Hole.user_id == user_id).delete()
+    db.query(RuleProposal).filter(
+        RuleProposal.user_id == user_id, RuleProposal.status == "proposed"
+    ).delete()
+    for h in holes:
+        db.add(Hole(
+            user_id=user_id, key=h["key"], title=h["title"], attempts=h["attempts"],
+            bypasses=h["bypasses"], exposure=h["exposure"], example=_json.dumps(h["example"]),
+        ))
+    for p in proposals:
+        db.add(RuleProposal(
+            user_id=user_id, hole_key=p["hole_key"], rule=_json.dumps(p["rule"]),
+            description=p["description"], backtest=_json.dumps(p["backtest"]),
+        ))
+    db.commit()
+
+
+def list_holes(db, user_id: str):
+    return db.query(Hole).filter(Hole.user_id == user_id).order_by(Hole.exposure.desc()).all()
+
+
+def list_rule_proposals(db, user_id: str, statuses: tuple[str, ...] | None = None):
+    q = db.query(RuleProposal).filter(RuleProposal.user_id == user_id)
+    if statuses:
+        q = q.filter(RuleProposal.status.in_(statuses))
+    return q.order_by(RuleProposal.id.desc()).all()
+
+
+def decide_rule_proposal(db, user_id: str, proposal_id: int, status: str):
+    row = (
+        db.query(RuleProposal)
+        .filter(RuleProposal.id == proposal_id, RuleProposal.user_id == user_id)
+        .first()
+    )
+    if row is None:
+        return None
+    row.status = status
+    row.decided_at = datetime.utcnow()
+    db.add(row)
+    db.commit()
+    return row
