@@ -9,8 +9,9 @@ This document describes the architecture of the FraudGuard AI application, the m
 FraudGuard AI is a full-stack web application that provides real-time fraud scoring and explainability for payment / transaction events. It contains:
 - A modern Next.js frontend for marketing pages and an authenticated dashboard.
 - A Python FastAPI backend that exposes REST endpoints for inference, audit history, and admin operations.
-- An ML model (XGBoost / tree-based model) served as a serialized artifact for fast prediction.
+- An XGBoost scorer (v2: named, calibrated features; legacy model kept as fallback) served in-process for fast prediction.
 - Explainability (SHAP TreeExplainer) to provide per-transaction feature attributions returned to the UI.
+- An advisory AI Investigator (Groq LLM) for held payments, and a Sparring Loop that attacks each tenant's own rules and proposes human-approved fixes.
 - A small relational database (SQLAlchemy-managed + Alembic migrations) for users, transactions and audit trail.
 
 Key design goals: low-latency inference, reproducible model behavior, explainable predictions, and a developer-friendly frontend.
@@ -37,16 +38,20 @@ Key design goals: low-latency inference, reproducible model behavior, explainabl
 - Services:
   - /api/v1/analyze — accepts transaction payload, returns `risk_score`, `status`, and `risk_factors`
   - Transaction and audit APIs — create/read historical scan results
-  - Explainer service (loaded alongside model) — computes SHAP TreeExplainer values, groups PCA-like features into human-friendly labels and returns top N drivers
+  - Explainer service (loaded alongside model) — computes SHAP TreeExplainer values with real feature names (v2) and returns the top 3 drivers
+  - Investigator (`app/services/investigator.py`) — Groq tool-calling agent with read-only, tenant-scoped tools; output is schema-validated and every claim must cite a recorded tool call; runs in a background task
+  - Sparring Loop (`app/sparring/`) — attack library, referee, defender candidates, backtest, closed rule DSL, approve/shadow/reject; optional nightly run (`SPARRING_NIGHTLY=1`)
+  - Agent payments (`app/services/agent_commerce.py`) — `initiator` mandate checks that only raise scores
 
 ### ML Components
-- Model: tree-based model (XGBoost / LightGBM or similar) trained offline
-- Preprocessing: stored scaler/feature pipeline ensures input features are in the canonical order (FEATURE_COLUMNS)
-- Explainability: SHAP TreeExplainer (fast for tree models) used at inference time to create per-feature attributions; downstream code groups V1–V28 PCA features into human-friendly buckets for UI consumption
-- Persistence: models and scalers saved with joblib or model-specific save and deployed with the backend
+- Model v2: XGBoost on 11 named features (`app/services/features.py`), isotonic-calibrated, trained by `ml/train.py` on the simulated Sparkov dataset with a time-ordered split. Artifacts: `backend/ml-models/fraud_model_v2.json`, `calibrator.pkl`, `categories.json`, `metrics.json`.
+- Legacy model: ULB-trained XGBoost fed hashed merchant/location features; used only if v2 artifacts are missing or `FRAUD_MODEL_VERSION=legacy`.
+- One feature function builds features for training and serving, so training/serving skew cannot recur; `tests/test_predict_parity.py` guards the legacy scaler order.
+- Explainability: SHAP TreeExplainer over the active model.
+- Training gate: `python ml/train.py --gate` fails if a retrain reopens a Sparring hole that the standard fixes close.
 
 ### Data & Storage
-- Primary DB: relational DB (SQLAlchemy) for users, transactions, audit logs, API keys
+- Primary DB: relational DB (SQLAlchemy) for users, transactions, transaction details (merchant, category, customer_ref, initiator), outcomes (analyst labels), case files, Sparring holes and rule proposals, API keys
 - ML artifacts: stored in `ml-models/` in repo for dev; production should use object storage (S3, Azure Blob) with versioning
 - Logs & metrics: application logs, structured events, and metrics (Prometheus / Grafana recommended)
 
@@ -54,32 +59,27 @@ Key design goals: low-latency inference, reproducible model behavior, explainabl
 
 ## 3. AI Fraud-Detection Pipeline (detailed)
 
-1. Data collection
-   - Transaction events (amount, time, anonymized features V1..V28, etc.) are recorded or streamed to the backend.
-   - A normalized feature vector is prepared using the same preprocessing pipeline used at training.
+```
+every transaction -> TIER 1 scorer (~16 ms median, 19 ms p95 in-process)
+    features.build_features(txn, customer history) -> XGBoost -> isotonic calibration
+    score = max(model, keyword rules, approved tenant rules, agent mandate flags)
+    status from the tenant's review/block thresholds
+                 | PENDING_REVIEW, analyst clicks "Run AI investigation"
+TIER 2 investigator (seconds): tools -> case file -> analyst decides (advisory)
+                 |
+TIER 3 sparring loop (on demand / nightly): attacker -> referee -> defender -> backtest -> approve | shadow | reject
+```
 
-2. Feature preparation
-   - `FEATURE_COLUMNS` enforces a canonical order.
-   - Numeric normalization (scaler) and any derived features are applied identically to training-time processing.
+1. Request. `/api/v1/analyze` accepts amount, merchant, location, time and optional `category`, `customer_ref`, `initiator`.
+2. Features. With a `customer_ref`, history is read from `transaction_details` (prior transactions only). Missing history is NaN.
+3. Scoring. v2 probability is calibrated to a 0-100 score. Keyword rules are reported separately as `rule_hits`. Approved tenant rules (Sparring) and mandate flags can only raise the score; shadow rules are logged in `shadow_rule_hits`.
+4. Explainability. SHAP on the active model returns the top 3 drivers as `risk_factors`.
+5. Persistence. The scan, its details and decision are stored (best effort; a DB failure never blocks the response).
+6. Investigation. Read-only tools (`get_customer_history`, `get_merchant_stats`, `get_model_explanation`, `run_counterfactual`) feed a Groq LLM; the result is validated and stored in `case_files`. Failures leave the payment in the normal queue.
+7. Sparring. Fixed attack transforms are replayed by plain code; fixes are closed-DSL rules (`normalize_keywords`, `velocity`, `high_amount`, `night_amount`) backtested on 720 benign transactions with a 1% false-hold budget, then approved by a person.
+8. Feedback. Analysts label outcomes (`outcomes`); labelled frauds from a tenant seed its Sparring attacks. Retrain with `ml/train.py`.
 
-3. Model inference
-   - Backend loads the trained tree model on startup and keeps it in memory.
-   - For each /analyze request: the cleaned feature vector is passed to the model to produce a probability/risk score.
-   - A simple threshold mapping is applied to convert the score to an application `status` (e.g., <30 → APPROVED, 30–70 → PENDING_REVIEW, >70 → BLOCK_TRANSACTION).
-
-4. Explainability (SHAP)
-   - For tree-based models, `shap.TreeExplainer(model)` is used; SHAP values for the feature vector are computed at inference time.
-   - SHAP values are grouped/mapped into human-readable drivers (e.g., grouping `V1..V5` as "Velocity", `V6..V10` as "Payment Behavior").
-   - The API returns the top-3 contributing drivers and their relative magnitudes as `risk_factors` alongside the `risk_score`.
-   - The frontend visualizes these as horizontal bars with color mapping (teal/amber/red) matching the `status`.
-
-5. Persistence & auditing
-   - Each scan is optionally recorded in the DB for the ledger / history view with the score, status, and explanation metadata for later review and training.
-
-6. Retraining & feedback loop (recommended)
-   - Periodically re-train models using recent labeled data (confirmed fraud / cleared transactions).
-   - Store training metadata, dataset versions, and model versions.
-   - Consider incremental retraining or nightly batch jobs.
+Benchmark (same 60,000-row Sparkov test sample): v2 PR-AUC 0.785, recall at 1% review rate 0.905; previous pipeline 0.006 / 0.004. Sparkov is simulated, so this validates the pipeline, not real-world catch rates.
 
 ---
 
@@ -114,7 +114,7 @@ Key design goals: low-latency inference, reproducible model behavior, explainabl
 
 ## 5. Deployment & CI/CD
 
-- Frontend: Next.js app — deploy static pages and server components via Vercel, Netlify, or containerized Node server.
+- Frontend: Next.js app (Vercel) — deploy static pages and server components via Vercel, Netlify, or containerized Node server.
 - Backend: Containerize the FastAPI service (Docker) and deploy to Kubernetes / AWS ECS / Azure Container Instances with environment-specific config.
 - Model artifacts: store in an artifact registry or object storage and pull at deployment time.
 - CI/CD pipeline should run linting, tests, build artifacts, and publish the frontend and backend images.
@@ -146,7 +146,9 @@ Key design goals: low-latency inference, reproducible model behavior, explainabl
 ## 7. Files & Entry Points (important repo locations)
 - Frontend: `frontend/src/` (Next.js app)
 - Backend: `backend/main.py` (API), `backend/app/services/explainer.py` (SHAP explainer service)
-- ML artifacts: `ml-models/` (training artifacts stored for development)
+- ML: `ml/train.py` (training, `--gate`), `backend/ml-models/` (served artifacts), `backend/app/services/features.py`
+- Agents: `backend/app/services/investigator.py`, `backend/app/sparring/`, `backend/app/services/agent_commerce.py`
+- Design notes: `docs/AgenticAI.md`, `docs/MODEL_CARD.md`, `docs/TestingGuide.md`
 - DB migrations: `backend/alembic/` and `alembic.ini`
 - Tests: `backend/tests/` (pytest)
 

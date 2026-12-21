@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 import hashlib
 import secrets
-from sqlalchemy import create_engine, Column, Integer, String, Numeric, DateTime, ForeignKey, func, Boolean
+from sqlalchemy import create_engine, Column, Integer, String, Numeric, DateTime, ForeignKey, func, Boolean, Text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, relationship
@@ -149,6 +149,93 @@ class RulesEngineSettings(Base):
     location_mismatch_min_score = Column(Integer, nullable=False, default=85)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class TransactionDetail(Base):
+    """Request context for a scored transaction (what the Investigator reads)."""
+    __tablename__ = "transaction_details"
+    __table_args__ = {"schema": DB_SCHEMA} if DB_SCHEMA else {}
+    tx_id = Column(
+        TX_ID_TYPE,
+        ForeignKey("transactions.id" if IS_SQLITE else "fraudguard.transactions.id", ondelete="CASCADE"),
+        primary_key=True,
+        index=True,
+    )
+    merchant = Column(String, nullable=True)
+    category = Column(String, nullable=True)
+    customer_ref = Column(String, nullable=True, index=True)
+    initiator_type = Column(String, nullable=True)
+    agent_id = Column(String, nullable=True, index=True)
+    txn_time = Column(String, nullable=True)
+    ml_score = Column(Integer, nullable=True)
+    rule_hits = Column(Text, nullable=True)  # JSON list
+    status = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class Outcome(Base):
+    """Ground-truth label for a transaction, supplied by an analyst."""
+    __tablename__ = "outcomes"
+    __table_args__ = {"schema": DB_SCHEMA} if DB_SCHEMA else {}
+    tx_id = Column(
+        TX_ID_TYPE,
+        ForeignKey("transactions.id" if IS_SQLITE else "fraudguard.transactions.id", ondelete="CASCADE"),
+        primary_key=True,
+        index=True,
+    )
+    label = Column(String, nullable=False)  # "fraud" | "legit"
+    source = Column(String, nullable=False, default="analyst")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class CaseFile(Base):
+    """Investigator output for a held transaction."""
+    __tablename__ = "case_files"
+    __table_args__ = {"schema": DB_SCHEMA} if DB_SCHEMA else {}
+    tx_id = Column(
+        TX_ID_TYPE,
+        ForeignKey("transactions.id" if IS_SQLITE else "fraudguard.transactions.id", ondelete="CASCADE"),
+        primary_key=True,
+        index=True,
+    )
+    user_id = Column(String, nullable=False, index=True)
+    status = Column(String, nullable=False, default="pending")  # pending | ready | failed
+    recommendation = Column(String, nullable=True)
+    body = Column(Text, nullable=True)  # JSON case file
+    model = Column(String, nullable=True)
+    error = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class Hole(Base):
+    """A reproducible bypass found by the Sparring Loop referee."""
+    __tablename__ = "holes"
+    __table_args__ = {"schema": DB_SCHEMA} if DB_SCHEMA else {}
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(String, nullable=False, index=True)
+    key = Column(String, nullable=False)
+    title = Column(String, nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    bypasses = Column(Integer, nullable=False, default=0)
+    exposure = Column(Numeric(14, 2), nullable=False, default=0)
+    example = Column(Text, nullable=True)  # JSON list of steps
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class RuleProposal(Base):
+    """A defender-proposed rule awaiting (or past) human approval."""
+    __tablename__ = "rule_proposals"
+    __table_args__ = {"schema": DB_SCHEMA} if DB_SCHEMA else {}
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(String, nullable=False, index=True)
+    hole_key = Column(String, nullable=False)
+    rule = Column(Text, nullable=False)  # JSON, validated by rules_dsl
+    description = Column(String, nullable=False)
+    backtest = Column(Text, nullable=True)  # JSON
+    status = Column(String, nullable=False, default="proposed", index=True)  # proposed|approved|shadow|rejected
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    decided_at = Column(DateTime(timezone=True), nullable=True)
 
 
 def create_tables():
@@ -450,3 +537,198 @@ def update_rules_engine_settings(
     db.commit()
     db.refresh(row)
     return row
+
+
+# ---------------------------------------------------------------------------
+# Agentic AI: transaction details, outcomes, case files
+# ---------------------------------------------------------------------------
+
+def save_transaction_detail(
+    db,
+    tx_id: str,
+    merchant: str | None,
+    category: str | None,
+    customer_ref: str | None,
+    txn_time: str | None,
+    ml_score: int | None,
+    rule_hits: list[str] | None,
+    status: str | None,
+    initiator_type: str | None = None,
+    agent_id: str | None = None,
+):
+    import json as _json
+    row = TransactionDetail(
+        tx_id=tx_id,
+        merchant=merchant,
+        category=category,
+        customer_ref=customer_ref,
+        initiator_type=initiator_type,
+        agent_id=agent_id,
+        txn_time=txn_time,
+        ml_score=ml_score,
+        rule_hits=_json.dumps(rule_hits or []),
+        status=status,
+    )
+    db.add(row)
+    db.commit()
+    return row
+
+
+def get_transaction_for_user(db, tx_id: str, user_id: str):
+    """Return the Transaction only if it belongs to user_id (tenant scoping)."""
+    return (
+        db.query(Transaction)
+        .filter(Transaction.id == tx_id, Transaction.user_id == user_id)
+        .first()
+    )
+
+
+def get_transaction_detail(db, tx_id: str):
+    return db.query(TransactionDetail).filter(TransactionDetail.tx_id == tx_id).first()
+
+
+def get_recent_transactions_for_user(db, user_id: str, limit: int = 50, customer_ref: str | None = None):
+    q = db.query(Transaction, TransactionDetail).outerjoin(
+        TransactionDetail, TransactionDetail.tx_id == Transaction.id
+    ).filter(Transaction.user_id == user_id)
+    if customer_ref:
+        q = q.filter(TransactionDetail.customer_ref == customer_ref)
+    return q.order_by(Transaction.created_at.desc()).limit(limit).all()
+
+
+def set_outcome(db, tx_id: str, label: str, source: str = "analyst"):
+    row = db.query(Outcome).filter(Outcome.tx_id == tx_id).first()
+    if row is None:
+        row = Outcome(tx_id=tx_id, label=label, source=source)
+    else:
+        row.label = label
+        row.source = source
+    db.add(row)
+    db.commit()
+    return row
+
+
+def get_outcome(db, tx_id: str):
+    return db.query(Outcome).filter(Outcome.tx_id == tx_id).first()
+
+
+def get_case_file(db, tx_id: str):
+    return db.query(CaseFile).filter(CaseFile.tx_id == tx_id).first()
+
+
+def upsert_case_file(db, tx_id: str, user_id: str, **fields):
+    row = get_case_file(db, tx_id)
+    if row is None:
+        row = CaseFile(tx_id=tx_id, user_id=user_id, created_at=datetime.utcnow())
+    for k, v in fields.items():
+        setattr(row, k, v)
+    db.add(row)
+    db.commit()
+    return row
+
+
+def count_case_files_today(db, user_id: str) -> int:
+    start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    return (
+        db.query(CaseFile)
+        .filter(CaseFile.user_id == user_id, CaseFile.created_at >= start)
+        .count()
+    )
+
+
+def get_customer_history_rows(
+    db, user_id: str, customer_ref: str, limit: int = 200, exclude_tx_id: str | None = None
+) -> list[dict]:
+    """Prior transactions for one customer in the shape features.build_features expects."""
+    from app.services.features import parse_ts
+
+    rows = get_recent_transactions_for_user(db, user_id, limit=limit, customer_ref=customer_ref)
+    out = []
+    for tx, detail in rows:
+        if exclude_tx_id and str(tx.id) == str(exclude_tx_id):
+            continue
+        created = tx.created_at.replace(tzinfo=None) if tx.created_at else None
+        out.append({
+            "amount": float(tx.amount),
+            "ts": parse_ts(detail.txn_time if detail else None, created),
+            "merchant": detail.merchant if detail else None,
+            "category": detail.category if detail else None,
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Sparring Loop
+# ---------------------------------------------------------------------------
+
+def replace_sparring_results(db, user_id: str, holes: list[dict], proposals: list[dict]):
+    """Replace this tenant's open holes and undecided proposals with a fresh run."""
+    import json as _json
+
+    db.query(Hole).filter(Hole.user_id == user_id).delete()
+    db.query(RuleProposal).filter(
+        RuleProposal.user_id == user_id, RuleProposal.status == "proposed"
+    ).delete()
+    for h in holes:
+        db.add(Hole(
+            user_id=user_id, key=h["key"], title=h["title"], attempts=h["attempts"],
+            bypasses=h["bypasses"], exposure=h["exposure"], example=_json.dumps(h["example"]),
+        ))
+    for p in proposals:
+        db.add(RuleProposal(
+            user_id=user_id, hole_key=p["hole_key"], rule=_json.dumps(p["rule"]),
+            description=p["description"], backtest=_json.dumps(p["backtest"]),
+        ))
+    db.commit()
+
+
+def list_holes(db, user_id: str):
+    return db.query(Hole).filter(Hole.user_id == user_id).order_by(Hole.exposure.desc()).all()
+
+
+def list_rule_proposals(db, user_id: str, statuses: tuple[str, ...] | None = None):
+    q = db.query(RuleProposal).filter(RuleProposal.user_id == user_id)
+    if statuses:
+        q = q.filter(RuleProposal.status.in_(statuses))
+    return q.order_by(RuleProposal.id.desc()).all()
+
+
+def decide_rule_proposal(db, user_id: str, proposal_id: int, status: str):
+    row = (
+        db.query(RuleProposal)
+        .filter(RuleProposal.id == proposal_id, RuleProposal.user_id == user_id)
+        .first()
+    )
+    if row is None:
+        return None
+    row.status = status
+    row.decided_at = datetime.utcnow()
+    db.add(row)
+    db.commit()
+    return row
+
+
+def count_agent_customers_last_hour(db, user_id: str, agent_id: str) -> int:
+    """Distinct customers this agent has transacted for within the last hour (this tenant)."""
+    from datetime import timedelta
+
+    cutoff = datetime.utcnow() - timedelta(hours=1)
+    rows = (
+        db.query(TransactionDetail.customer_ref)
+        .join(Transaction, Transaction.id == TransactionDetail.tx_id)
+        .filter(
+            Transaction.user_id == user_id,
+            TransactionDetail.agent_id == agent_id,
+            Transaction.created_at >= cutoff,
+        )
+        .distinct()
+        .all()
+    )
+    return len([r for r in rows if r[0]])
+
+
+def list_sparring_user_ids(db) -> list[str]:
+    """Tenants that have run the Sparring Loop before (holes or proposals on record)."""
+    ids = {r[0] for r in db.query(Hole.user_id).distinct().all()}
+    ids |= {r[0] for r in db.query(RuleProposal.user_id).distinct().all()}
+    return sorted(ids)

@@ -20,9 +20,26 @@ export interface AnalyzeRequest {
   location?: string;
   time?: string;
   user_id?: string;
+  customer_ref?: string;
+  /** Set when an AI agent made the payment on a person's behalf. */
+  initiator?: AgentInitiator;
+}
+
+export interface AgentInitiator {
+  type: "human" | "agent";
+  agent_id?: string;
+  mandate_limit?: number;
+  mandate_merchants?: string[];
+  /** ISO datetime */
+  mandate_expires?: string;
 }
 
 export interface AnalyzeResponse {
+  transaction_id?: string | null;
+  ml_score?: number | null;
+  rule_hits?: string[];
+  shadow_rule_hits?: string[];
+  mandate_flags?: string[];
   risk_score: number;
   status: "APPROVED" | "PENDING_REVIEW" | "BLOCK_TRANSACTION";
   applied_rules?: RulesEngineSettings;
@@ -190,6 +207,8 @@ export interface TransactionRecord {
   status: "risk" | "safe";
   timestamp: string | null;
   location?: string | null;
+  decision?: "APPROVED" | "PENDING_REVIEW" | "BLOCK_TRANSACTION" | null;
+  outcome?: "fraud" | "legit" | null;
 }
 
 /** GET /api/v1/transactions/:id */
@@ -358,54 +377,110 @@ export async function pingBackend(): Promise<PingResponse> {
   return request<PingResponse>("/api/v1/ping");
 }
 
-// ---------------------------------------------------------------------------
-// CoCo agent workflow — reads Snowflake tables the CoCo CLI pipeline writes
-// to (coco/sql/001_schema.sql). The pipeline itself runs through `cortex`,
-// not through this API; these are read-only views for the dashboard.
-// ---------------------------------------------------------------------------
+// ── Investigator (agentic case files) ────────────────────────────────────────
 
-export type PipelineRunStatus = "ingesting" | "ingested" | "scored" | "decided" | "reported" | "failed";
-
-export interface PipelineRun {
-  run_id: string;
-  status: PipelineRunStatus;
-  row_count: number;
-  reject_count: number;
-  block_count: number;
-  hold_count: number;
-  clear_count: number;
-  started_at: string;
-  finished_at: string | null;
+export interface CaseFileEvidence {
+  claim: string;
+  tool: string;
+  call_id: string;
 }
 
-export interface RiskBreakdownPoint {
-  run_id: string;
-  started_at: string;
-  block_count: number;
-  hold_count: number;
-  clear_count: number;
+export interface CaseFileBody {
+  recommendation: "approve" | "review" | "block";
+  summary: string;
+  evidence: CaseFileEvidence[];
+  against: string[];
+  would_change_my_mind: string;
 }
 
-export interface RoiLedgerEntry {
-  run_id: string;
-  dollars_blocked: number;
-  dollars_held: number;
-  analyst_minutes_saved: number;
-  false_positive_rate: number | null;
-  reported_at: string;
+export interface CaseFileResponse {
+  status: "none" | "pending" | "ready" | "failed";
+  recommendation?: "approve" | "review" | "block" | null;
+  case_file: CaseFileBody | null;
+  model?: string | null;
+  error?: string | null;
 }
 
-/** GET /api/v1/agent/runs */
-export async function getAgentRuns(limit = 20): Promise<PipelineRun[]> {
-  return request<PipelineRun[]>(`/api/v1/agent/runs?limit=${limit}`);
+/** POST /api/v1/transactions/:id/investigate (queues an advisory investigation) */
+export async function investigateTransaction(userId: string, txId: string): Promise<{ status: string }> {
+  return request<{ status: string }>(
+    `/api/v1/transactions/${txId}/investigate?user_id=${encodeURIComponent(userId)}`,
+    { method: "POST" }
+  );
 }
 
-/** GET /api/v1/agent/risk-breakdown */
-export async function getRiskBreakdown(limit = 20): Promise<RiskBreakdownPoint[]> {
-  return request<RiskBreakdownPoint[]>(`/api/v1/agent/risk-breakdown?limit=${limit}`);
+/** GET /api/v1/transactions/:id/case-file */
+export async function getCaseFile(userId: string, txId: string): Promise<CaseFileResponse> {
+  return request<CaseFileResponse>(
+    `/api/v1/transactions/${txId}/case-file?user_id=${encodeURIComponent(userId)}`
+  );
 }
 
-/** GET /api/v1/agent/roi-ledger */
-export async function getRoiLedger(limit = 20): Promise<RoiLedgerEntry[]> {
-  return request<RoiLedgerEntry[]>(`/api/v1/agent/roi-ledger?limit=${limit}`);
+/** POST /api/v1/transactions/:id/outcome (analyst label: was this fraud?) */
+export async function recordOutcome(
+  userId: string,
+  txId: string,
+  label: "fraud" | "legit"
+): Promise<{ tx_id: string; label: string }> {
+  return request<{ tx_id: string; label: string }>(`/api/v1/transactions/${txId}/outcome`, {
+    method: "POST",
+    body: JSON.stringify({ user_id: userId, label }),
+  });
+}
+
+
+// ── Sparring Loop ────────────────────────────────────────────────────────────
+
+export interface SparringHole {
+  id: number;
+  key: string;
+  title: string;
+  attempts: number;
+  bypasses: number;
+  exposure: number;
+  example: Array<Record<string, string | number>> | null;
+}
+
+export interface SparringProposal {
+  id: number;
+  hole_key: string;
+  description: string;
+  status: "proposed" | "approved" | "shadow" | "rejected";
+  rule: Record<string, unknown>;
+  backtest: {
+    closed: number;
+    of: number;
+    extra_holds: number;
+    benign_total: number;
+    extra_hold_rate: number;
+  } | null;
+}
+
+export interface SparringState {
+  holes: SparringHole[];
+  proposals: SparringProposal[];
+}
+
+/** GET /api/v1/sparring/:id */
+export async function getSparringState(userId: string): Promise<SparringState> {
+  return request<SparringState>(`/api/v1/sparring/${encodeURIComponent(userId)}`);
+}
+
+/** POST /api/v1/sparring/run */
+export async function runSparring(
+  userId: string
+): Promise<{ holes: number; proposals: number; attempts: number; seeds: number }> {
+  return request(`/api/v1/sparring/run?user_id=${encodeURIComponent(userId)}`, { method: "POST" });
+}
+
+/** POST /api/v1/sparring/proposals/:id/decision */
+export async function decideSparringProposal(
+  userId: string,
+  proposalId: number,
+  decision: "approve" | "reject" | "shadow"
+): Promise<{ id: number; status: string }> {
+  return request(`/api/v1/sparring/proposals/${proposalId}/decision`, {
+    method: "POST",
+    body: JSON.stringify({ user_id: userId, decision }),
+  });
 }

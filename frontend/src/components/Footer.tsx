@@ -7,11 +7,12 @@ import { usePathname } from "next/navigation";
 
 export default function Footer() {
   const pathname = usePathname();
-  if (pathname?.startsWith("/dashboard")) return null;
+  if (pathname?.startsWith("/dashboard") || pathname === "/login" || pathname === "/signup") return null;
   const currentYear = 2026;
 
   const productLinks = [
     { label: "Pricing", href: "/#pricing" },
+    { label: "Technical Docs", href: "/docs" },
     { label: "API Docs", href: "/api-docs" },
     { label: "Dashboard", href: "/dashboard" },
   ];

@@ -1,0 +1,19 @@
+{
+  "v2": {
+    "pr_auc": 0.7845158956170668,
+    "recall_at_1pct_review": 0.9047619047619048
+  },
+  "legacy": {
+    "pr_auc": 0.005578964979423288,
+    "recall_at_1pct_review": 0.004329004329004329
+  },
+  "v2_full_test": {
+    "pr_auc": 0.8044238373827245,
+    "recall_at_1pct_review": 0.9146853146853147
+  },
+  "compare_rows": 60000,
+  "compare_fraud": 231,
+  "test_rows": 555719,
+  "test_fraud": 2145,
+  "note": "Sparkov is simulated; not a real-world catch-rate claim."
+}

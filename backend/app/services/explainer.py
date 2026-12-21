@@ -14,38 +14,13 @@ import predict
 _EXPLAINER: shap.TreeExplainer | None = None
 _EXPLAINER_MODEL_ID: int | None = None
 
+# The legacy model's V1..V28 are not real signals at serving time (they are a
+# hash of merchant+location), so they get one honest, non-descriptive label.
 _FEATURE_LABELS = {
     "Time": "Transaction timing",
     "Amount": "Transaction amount",
-    "V1": "Cardholder behavior drift",
-    "V2": "Cardholder behavior drift",
-    "V3": "Device/session irregularity",
-    "V4": "Device/session irregularity",
-    "V5": "Transaction velocity spike",
-    "V6": "Transaction velocity spike",
-    "V7": "Geographic anomaly",
-    "V8": "Geographic anomaly",
-    "V9": "Merchant category shift",
-    "V10": "Merchant category shift",
-    "V11": "Temporal pattern outlier",
-    "V12": "Merchant/Location Inconsistency",
-    "V13": "Temporal pattern outlier",
-    "V14": "Merchant/Location Inconsistency",
-    "V15": "Channel mismatch",
-    "V16": "Channel mismatch",
-    "V17": "Spending profile deviation",
-    "V18": "Spending profile deviation",
-    "V19": "Location/merchant mismatch",
-    "V20": "Location/merchant mismatch",
-    "V21": "Sequence anomaly",
-    "V22": "Sequence anomaly",
-    "V23": "Residual fraud signal",
-    "V24": "Residual fraud signal",
-    "V25": "Behavioral outlier",
-    "V26": "Behavioral outlier",
-    "V27": "Composite fraud signature",
-    "V28": "Composite fraud signature",
 }
+_ANON_LABEL = "Merchant/location profile (anonymised)"
 
 
 def _get_model():
@@ -70,12 +45,49 @@ def _get_explainer() -> shap.TreeExplainer:
     return _EXPLAINER
 
 
+_V2_LABELS = {
+    "log_amount": "Transaction amount",
+    "hour_sin": "Time of day",
+    "hour_cos": "Time of day",
+    "day_of_week": "Day of week",
+    "category_code": "Merchant category",
+    "count_1h": "Transactions in the last hour",
+    "count_24h": "Transactions in the last 24 hours",
+    "amount_vs_median_30d": "Amount vs customer's usual spend",
+    "secs_since_prev": "Time since previous transaction",
+    "first_time_merchant": "First time at this merchant",
+    "first_time_category": "First time in this category",
+}
+_V2_EXPLAINER = None
+_V2_EXPLAINER_ID: int | None = None
+
+
+def _explain_v2(frame: pd.DataFrame, risk_score: float | None) -> list[dict[str, Any]]:
+    global _V2_EXPLAINER, _V2_EXPLAINER_ID
+    if _V2_EXPLAINER is None or _V2_EXPLAINER_ID != id(predict.V2_BOOSTER):
+        _V2_EXPLAINER = shap.TreeExplainer(predict.V2_BOOSTER)
+        _V2_EXPLAINER_ID = id(predict.V2_BOOSTER)
+    row = np.asarray(_V2_EXPLAINER.shap_values(frame))[0].astype(float)
+    if risk_score is not None and float(risk_score) > 50:
+        row = np.maximum(0.0, row)
+    grouped: OrderedDict[str, float] = OrderedDict()
+    for name, val in zip(frame.columns, row):
+        label = _V2_LABELS.get(name, name)
+        grouped[label] = grouped.get(label, 0.0) + float(val)
+    ranked = sorted(grouped.items(), key=lambda kv: abs(kv[1]), reverse=True)[:3]
+    return [{"feature": k, "contribution": round(v, 6)} for k, v in ranked]
+
+
 def build_prediction_input(
     amount: float,
     merchant: str,
     location: str = "",
     time_str: str = "",
+    category: str = "",
+    history: list[dict] | None = None,
 ) -> pd.DataFrame:
+    if predict.v2_active():
+        return predict.v2_feature_frame(amount, merchant, category, time_str, history)
     time_float = predict.time_to_seconds_since_midnight(time_str)
     v_features = predict.simulate_v_features(merchant, location)
     scaled_time, scaled_amount = predict._apply_scaler(time_float, float(amount), v_features)
@@ -85,7 +97,7 @@ def build_prediction_input(
 
 
 def _resolve_feature_label(feature_name: str) -> str:
-    return _FEATURE_LABELS.get(feature_name, feature_name)
+    return _FEATURE_LABELS.get(feature_name, _ANON_LABEL)
 
 
 def _extract_shap_row(input_df: pd.DataFrame) -> np.ndarray:
@@ -105,6 +117,11 @@ def _extract_shap_row(input_df: pd.DataFrame) -> np.ndarray:
 def get_prediction_explanation(input_df: pd.DataFrame, risk_score: float | None = None) -> list[dict[str, Any]]:
     if not isinstance(input_df, pd.DataFrame):
         input_df = pd.DataFrame(input_df)
+
+    from app.services.features import FEATURE_NAMES
+
+    if list(input_df.columns) == FEATURE_NAMES and predict.v2_active():
+        return _explain_v2(input_df.head(1), risk_score)
 
     missing = [feature for feature in predict.FEATURE_COLUMNS if feature not in input_df.columns]
     if missing:

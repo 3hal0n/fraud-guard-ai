@@ -7,7 +7,7 @@ import { Frame, Heading } from "@/components/marketing/ui";
 const faqs = [
   {
     q: "How fast is scoring?",
-    a: "The XGBoost model is loaded once at startup and kept in memory, so there are no per-request cold loads. In our benchmark (scripts/bench_latency.py, in-process, excluding network) median server-side time including SHAP explanations is about 19 ms, with p95 around 28 ms. Real-world latency also depends on your network distance to the API.",
+    a: "The XGBoost model is loaded once at startup and kept in memory, so there are no per-request cold loads. In our benchmark (scripts/bench_latency.py, in-process, excluding network) median server-side time including SHAP explanations is about 16 ms, with p95 around 19 ms. Real-world latency also depends on your network distance to the API.",
   },
   {
     q: "What happens if the FraudGuard API goes down?",
@@ -15,7 +15,15 @@ const faqs = [
   },
   {
     q: "Does FraudGuard AI train on my customer data?",
-    a: "No. Your data is your own. We use anonymized PCA feature vectors for global threat detection, meaning your specific user PII (names, emails, raw card numbers) is never used to train global models."
+    a: "No. We do not train shared models on your transactions. The scoring model is trained offline on a public simulated benchmark, and the analyst labels you add stay in your own tenant."
+  },
+  {
+    q: "Is an AI deciding whether to block my customers?",
+    a: "No. The score comes from a fast gradient-boosted model plus explicit rules. The AI investigator only writes an advisory case file for held payments, with every claim tied to a recorded check, and the Sparring Loop only proposes rules that you approve, shadow or reject. If the language model is unavailable, payments simply stay in your normal review queue."
+  },
+  {
+    q: "How accurate is the model?",
+    a: "On the Sparkov benchmark the current model reaches PR-AUC 0.785 and catches about 90% of fraud while reviewing 1% of transactions, against 0.006 for the previous pipeline on the same sample. Sparkov is simulated data, so treat this as proof the pipeline works, not as a promise about your real traffic."
   },
   {
     q: "Can I customize what gets blocked?",

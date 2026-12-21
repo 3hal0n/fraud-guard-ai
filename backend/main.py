@@ -1,10 +1,10 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, UploadFile, File, Header, Form, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile, File, Header, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from predict import predict_fraud, load_models
+from predict import predict_fraud, predict_fraud_detail, load_models
 from app.services.explainer import build_prediction_input, get_prediction_explanation
-from app.services.snowflake_client import query as sf_query, SnowflakeNotConfigured
+from app.services.agent_commerce import Initiator, evaluate as evaluate_initiator
 import uuid
 import os
 import csv
@@ -19,6 +19,19 @@ from db import (
     get_user_telemetry_counts,
     increment_usage,
     save_transaction,
+    save_transaction_detail,
+    get_customer_history_rows,
+    get_transaction_for_user,
+    get_transaction_detail,
+    set_outcome,
+    get_outcome,
+    get_case_file,
+    upsert_case_file,
+    count_case_files_today,
+    count_agent_customers_last_hour,
+    list_holes,
+    list_rule_proposals,
+    decide_rule_proposal,
     get_transaction_locations,
     save_or_update_payment,
     get_payment_history,
@@ -50,6 +63,8 @@ class TransactionRequest(BaseModel):
     location: str | None = None
     time: str | None = None          # e.g. "2026-02-26 13:13"
     user_id: str | None = None
+    customer_ref: str | None = None  # integrator-supplied hashed customer id
+    initiator: Initiator | None = None  # set when an AI agent made the payment
 
 
 class CheckoutSessionRequest(BaseModel):
@@ -67,17 +82,6 @@ class RulesEngineSettingsUpdateRequest(BaseModel):
     block_on_location_mismatch: bool = False
     location_mismatch_min_score: int = Field(default=85, ge=1, le=100)
 
-
-class AgentAlertPayload(BaseModel):
-    """Posted by the CoCo `decide-and-act` skill (see coco/skills/decide-and-act)."""
-    run_id: str
-    action: Literal["block", "hold_summary"]
-    txn_id: str | None = None
-    user_id: str | None = None
-    amount: float | None = None
-    rationale: str | None = None
-    count: int | None = None
-    dollars: float | None = None
 
 # ---------------------------------------------------------------------------
 # Lifespan: load ML models + start background jobs once at startup
@@ -107,6 +111,13 @@ async def lifespan(app: FastAPI):
         logger.info("Scheduled daily usage-reset job")
     except Exception:
         logger.exception("Failed to start background jobs")
+
+    if os.environ.get("SPARRING_NIGHTLY") == "1":
+        try:
+            _schedule_nightly_sparring()
+            logger.info("Scheduled nightly Sparring Loop run")
+        except Exception:
+            logger.exception("Failed to schedule nightly sparring")
 
     yield  # <- server is live and handling requests
 
@@ -583,6 +594,26 @@ def _schedule_daily_reset():
     t0.start()
 
 
+def _schedule_nightly_sparring():
+    """Opt-in (SPARRING_NIGHTLY=1): re-attack every tenant that has used Sparring, once a day."""
+    import threading
+
+    from app.sparring.engine import run_nightly
+
+    def _run_and_reschedule():
+        try:
+            logger.info("nightly sparring: %s", run_nightly(SessionLocal))
+        except Exception:
+            logger.exception("nightly sparring crashed")
+        t = threading.Timer(24 * 3600, _run_and_reschedule)
+        t.daemon = True
+        t.start()
+
+    t0 = threading.Timer(_seconds_until_next_utc_midnight() + 600, _run_and_reschedule)  # 00:10 UTC
+    t0.daemon = True
+    t0.start()
+
+
 @app.get("/")
 async def root():
     return {"message": "FraudGuard AI backend is running"}
@@ -724,6 +755,17 @@ async def get_transactions(user_id: str, limit: int = 20):
             .all()
         )
         location_map = get_transaction_locations(db, [str(t.id) for t in txns])
+        decision_map: dict[str, str | None] = {}
+        outcome_map: dict[str, str] = {}
+        try:
+            for t in txns:
+                d = get_transaction_detail(db, str(t.id))
+                decision_map[str(t.id)] = d.status if d else None
+                o = get_outcome(db, str(t.id))
+                if o:
+                    outcome_map[str(t.id)] = o.label
+        except Exception as extra_exc:
+            logger.warning("get_transactions extras unavailable: %s", extra_exc)
 
         return [
             {
@@ -733,6 +775,8 @@ async def get_transactions(user_id: str, limit: int = 20):
                 "status": "risk" if float(t.risk_score) >= 0.50 else "safe",
                 "timestamp": t.created_at.isoformat() if t.created_at else None,
                 "location": location_map.get(str(t.id)),
+                "decision": decision_map.get(str(t.id)),
+                "outcome": outcome_map.get(str(t.id)),
             }
             for t in txns
         ]
@@ -744,6 +788,192 @@ async def get_transactions(user_id: str, limit: int = 20):
             db.close()
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Agentic AI: outcomes + Investigator (docs/AgenticAI.md, phases 1-2)
+# ---------------------------------------------------------------------------
+
+class OutcomeRequest(BaseModel):
+    user_id: str
+    label: Literal["fraud", "legit"]
+
+
+def _investigations_per_day() -> int:
+    try:
+        return int(os.environ.get("INVESTIGATIONS_PER_DAY", "20"))
+    except ValueError:
+        return 20
+
+
+def _serialize_case_file(row) -> dict:
+    import json as _json
+
+    if row is None:
+        return {"status": "none", "case_file": None}
+    body = None
+    if row.body:
+        try:
+            body = _json.loads(row.body)
+        except ValueError:
+            body = None
+    return {
+        "status": row.status,
+        "recommendation": row.recommendation,
+        "case_file": body,
+        "model": row.model,
+        "error": row.error,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+@app.post("/api/v1/transactions/{tx_id}/outcome")
+async def record_outcome(tx_id: str, payload: OutcomeRequest):
+    """Record whether a transaction turned out to be fraud (training signal)."""
+    db = SessionLocal()
+    try:
+        if get_transaction_for_user(db, tx_id, payload.user_id) is None:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        set_outcome(db, tx_id, payload.label)
+        return {"tx_id": tx_id, "label": payload.label}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("record_outcome failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Failed to record outcome")
+    finally:
+        db.close()
+
+
+@app.post("/api/v1/transactions/{tx_id}/investigate", status_code=202)
+async def investigate(tx_id: str, user_id: str, background_tasks: BackgroundTasks):
+    """Queue an Investigator run for a held transaction. Advisory only."""
+    from app.services import investigator
+
+    if not investigator.is_configured():
+        raise HTTPException(status_code=503, detail="Investigator is not configured (GROQ_API_KEY)")
+    db = SessionLocal()
+    try:
+        if get_transaction_for_user(db, tx_id, user_id) is None:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        existing = get_case_file(db, tx_id)
+        if existing is not None and existing.status == "pending":
+            return {"status": "pending"}
+        if existing is None and count_case_files_today(db, user_id) >= _investigations_per_day():
+            raise HTTPException(status_code=429, detail="Daily investigation limit reached")
+        upsert_case_file(db, tx_id, user_id, status="pending", error=None)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("investigate enqueue failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Failed to start investigation")
+    finally:
+        db.close()
+
+    background_tasks.add_task(investigator.investigate_transaction, SessionLocal, tx_id, user_id)
+    return {"status": "pending"}
+
+
+@app.get("/api/v1/transactions/{tx_id}/case-file")
+async def get_transaction_case_file(tx_id: str, user_id: str):
+    """Return the Investigator case file, or an empty state on any error."""
+    db = SessionLocal()
+    try:
+        if get_transaction_for_user(db, tx_id, user_id) is None:
+            return {"status": "none", "case_file": None}
+        return _serialize_case_file(get_case_file(db, tx_id))
+    except Exception as exc:
+        logger.warning("get_case_file error for %s: %s", tx_id, exc)
+        return {"status": "none", "case_file": None}
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Sparring Loop (docs/AgenticAI.md, tier 3): PRO-only, human-approved rules
+# ---------------------------------------------------------------------------
+
+class ProposalDecisionRequest(BaseModel):
+    user_id: str
+    decision: Literal["approve", "reject", "shadow"]
+
+
+def _require_pro(db, user_id: str):
+    user = get_user(db, user_id)
+    if user is None or (user.plan or "FREE").upper() != "PRO":
+        raise HTTPException(status_code=403, detail="Sparring Loop requires the PRO plan")
+    return user
+
+
+@app.post("/api/v1/sparring/run")
+def run_sparring_loop(user_id: str):
+    """Attack this tenant's own configuration, then propose backtested fixes. Sync: runs in the threadpool."""
+    from app.sparring.engine import run_sparring
+
+    db = SessionLocal()
+    try:
+        _require_pro(db, user_id)
+        review = _default_rules_engine_settings()["review_threshold"]
+        try:
+            review = int(_serialize_rules_engine_settings(get_or_create_rules_engine_settings(db, user_id))["review_threshold"])
+        except Exception as rules_exc:
+            logger.warning("Sparring using default review threshold: %s", rules_exc)
+        return run_sparring(db, user_id, review_threshold=review)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Sparring run failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Sparring run failed")
+    finally:
+        db.close()
+
+
+@app.get("/api/v1/sparring/{user_id}")
+async def get_sparring_state(user_id: str):
+    import json as _json
+
+    db = SessionLocal()
+    try:
+        holes = [
+            {
+                "id": h.id, "key": h.key, "title": h.title, "attempts": h.attempts,
+                "bypasses": h.bypasses, "exposure": float(h.exposure),
+                "example": _json.loads(h.example) if h.example else None,
+            }
+            for h in list_holes(db, user_id)
+        ]
+        proposals = [
+            {
+                "id": p.id, "hole_key": p.hole_key, "description": p.description, "status": p.status,
+                "rule": _json.loads(p.rule), "backtest": _json.loads(p.backtest) if p.backtest else None,
+            }
+            for p in list_rule_proposals(db, user_id)
+        ]
+        return {"holes": holes, "proposals": proposals}
+    except Exception as exc:
+        logger.warning("get_sparring_state error for %s: %s", user_id, exc)
+        return {"holes": [], "proposals": []}
+    finally:
+        db.close()
+
+
+@app.post("/api/v1/sparring/proposals/{proposal_id}/decision")
+async def decide_sparring_proposal(proposal_id: int, payload: ProposalDecisionRequest):
+    db = SessionLocal()
+    try:
+        _require_pro(db, payload.user_id)
+        status = {"approve": "approved", "reject": "rejected", "shadow": "shadow"}[payload.decision]
+        row = decide_rule_proposal(db, payload.user_id, proposal_id, status)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Proposal not found")
+        return {"id": row.id, "status": row.status}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("decide proposal failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Failed to record decision")
+    finally:
+        db.close()
 
 
 @app.get("/api/v1/telemetry/{user_id}")
@@ -943,12 +1173,77 @@ async def analyze(
                 db_ok = False
 
         # ── Inference ───────────────────────────────────────────────────────
-        score, is_fraud = predict_fraud(
+        history: list[dict] = []
+        if db_ok and user_id and transaction.customer_ref:
+            try:
+                history = get_customer_history_rows(db, user_id, transaction.customer_ref)
+            except Exception as hist_exc:
+                db.rollback()
+                logger.warning("Customer history unavailable; scoring without it: %s", hist_exc)
+
+        detail = predict_fraud_detail(
             amount=transaction.amount,
             merchant=transaction.merchant,
             location=transaction.location or "",
             time_str=transaction.time or "",
+            category=transaction.category or "",
+            history=history,
         )
+        score, is_fraud = detail["risk_score"], detail["is_fraud"]
+
+        shadow_hits: list[str] = []
+        if db_ok and user_id:
+            try:
+                from app.sparring import rules_dsl
+                import json as _json
+                import predict as _predict
+                from app.services.features import parse_ts
+
+                live, shadow = [], []
+                for prop in list_rule_proposals(db, user_id, statuses=("approved", "shadow")):
+                    (live if prop.status == "approved" else shadow).append(rules_dsl.parse_rule(_json.loads(prop.rule)))
+                if live or shadow:
+                    kw = dict(
+                        amount=transaction.amount, merchant=transaction.merchant,
+                        location=transaction.location or "", ts=parse_ts(transaction.time),
+                        history=history, heuristic_fn=_predict._heuristic_score,
+                    )
+                    floor, live_hits = rules_dsl.apply_rules(live, **kw)
+                    _, shadow_hits = rules_dsl.apply_rules(shadow, **kw)
+                    if floor > score:
+                        score = floor
+                        is_fraud = score >= 50
+                    detail["rule_hits"] = list(detail["rule_hits"]) + live_hits
+            except Exception as rule_exc:
+                logger.warning("Tenant rules skipped: %s", rule_exc)
+
+        mandate_flags: list[str] = []
+        if transaction.initiator is not None and transaction.initiator.type == "agent":
+            try:
+                from app.services.features import parse_ts as _parse_ts
+
+                agent_customers = 0
+                if db_ok and user_id and transaction.initiator.agent_id:
+                    try:
+                        agent_customers = count_agent_customers_last_hour(db, user_id, transaction.initiator.agent_id)
+                        if transaction.customer_ref:
+                            agent_customers += 1  # include this payment's customer
+                    except Exception as agent_exc:
+                        db.rollback()
+                        logger.warning("Agent velocity unavailable: %s", agent_exc)
+                floor, mandate_flags = evaluate_initiator(
+                    transaction.initiator,
+                    amount=transaction.amount,
+                    merchant=transaction.merchant,
+                    ts=_parse_ts(transaction.time),
+                    customers_last_hour=agent_customers,
+                )
+                if floor > score:
+                    score = floor
+                    is_fraud = score >= 50
+                detail["rule_hits"] = list(detail["rule_hits"]) + mandate_flags
+            except Exception as mandate_exc:
+                logger.warning("Mandate evaluation skipped: %s", mandate_exc)
 
         rules = _default_rules_engine_settings()
         if user and (user.plan or "FREE").upper() == "PRO":
@@ -959,6 +1254,7 @@ async def analyze(
                 logger.warning("Failed to load rules engine settings; using defaults: %s", rules_exc)
 
         # ── Persist (best-effort; failure must not mask the result) ─────────
+        tx_id = None
         if db_ok:
             try:
                 tx_id = str(uuid.uuid4())
@@ -983,6 +1279,8 @@ async def analyze(
                 merchant=transaction.merchant,
                 location=transaction.location or "",
                 time_str=transaction.time or "",
+                category=transaction.category or "",
+                history=history,
             )
             risk_factors = get_prediction_explanation(explanation_input, risk_score=score)
         except Exception as explainer_exc:
@@ -990,13 +1288,37 @@ async def analyze(
 
         status = _status_from_rules(int(score), rules, risk_factors)
 
+        if db_ok and tx_id:
+            try:
+                save_transaction_detail(
+                    db,
+                    tx_id,
+                    transaction.merchant,
+                    transaction.category,
+                    transaction.customer_ref,
+                    transaction.time,
+                    detail["ml_score"],
+                    detail["rule_hits"],
+                    status,
+                    transaction.initiator.type if transaction.initiator else None,
+                    transaction.initiator.agent_id if transaction.initiator else None,
+                )
+            except Exception as detail_exc:
+                db.rollback()
+                logger.warning("Failed to persist transaction detail: %s", detail_exc)
+
         return {
+            "transaction_id": tx_id,
             "risk_score": int(score),
             "is_fraud": is_fraud,
             "status": status,
             "db_available": db_ok,
             "applied_rules": rules,
             "risk_factors": risk_factors,
+            "ml_score": detail["ml_score"],
+            "rule_hits": detail["rule_hits"],
+            "shadow_rule_hits": shadow_hits,
+            "mandate_flags": mandate_flags,
         }
     except HTTPException:
         raise
@@ -1128,117 +1450,3 @@ async def analyze_bulk_csv(user_id: str = Form(...), file: UploadFile = File(...
             db.close()
         except Exception:
             pass
-
-
-# ---------------------------------------------------------------------------
-# Agent workflow endpoints — read Snowflake tables the CoCo CLI pipeline
-# writes to (coco/sql/001_schema.sql) and relay alerts on its behalf.
-# The pipeline itself runs entirely through `cortex`, not through this
-# backend; these routes exist for the dashboard and for
-# coco/skills/decide-and-act/scripts/send_alert.py.
-# ---------------------------------------------------------------------------
-
-async def _dispatch_agent_alert(payload: AgentAlertPayload):
-    """Best-effort fan-out to Slack via an incoming webhook, if configured.
-    Never raises — a failed notification must not fail the pipeline step
-    that triggered it."""
-    webhook_url = os.environ.get("SLACK_WEBHOOK_URL")
-    if payload.action == "block":
-        text = (
-            f":rotating_light: *Auto-blocked* txn `{payload.txn_id}` "
-            f"(user `{payload.user_id}`, ${payload.amount}) — run `{payload.run_id}`\n"
-            f"{payload.rationale or ''}"
-        )
-    else:
-        text = (
-            f":mag: {payload.count} transaction(s) held for review "
-            f"(${payload.dollars}) — run `{payload.run_id}`"
-        )
-
-    logger.info("agent_alert[%s]: %s", payload.action, text)
-    if not webhook_url:
-        return
-
-    try:
-        import httpx
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            await client.post(webhook_url, json={"text": text})
-    except Exception as exc:
-        logger.warning("Failed to deliver agent alert to Slack: %s", exc)
-
-
-@app.post("/api/v1/agent/alert")
-async def agent_alert(payload: AgentAlertPayload):
-    """Called by the CoCo decide-and-act skill for auto-block / hold-summary events."""
-    await _dispatch_agent_alert(payload)
-    return {"received": True, "action": payload.action, "run_id": payload.run_id}
-
-
-@app.get("/api/v1/agent/runs")
-async def agent_runs(limit: int = 20):
-    """Recent CoCo pipeline runs, for the agent-workflow dashboard timeline."""
-    try:
-        rows = sf_query(
-            """
-            SELECT run_id, status, row_count, reject_count,
-                   block_count, hold_count, clear_count,
-                   started_at, finished_at
-            FROM FRAUDGUARD.ANALYTICS.pipeline_runs
-            ORDER BY started_at DESC
-            LIMIT %s
-            """,
-            (min(max(limit, 1), 100),),
-        )
-        return rows
-    except SnowflakeNotConfigured as exc:
-        logger.warning("agent_runs: Snowflake not configured: %s", exc)
-        return []
-    except Exception as exc:
-        logger.warning("agent_runs: Snowflake query failed: %s", exc)
-        return []
-
-
-@app.get("/api/v1/agent/risk-breakdown")
-async def agent_risk_breakdown(limit: int = 20):
-    """Block/hold/clear counts per run, for the dashboard breakdown chart."""
-    try:
-        rows = sf_query(
-            """
-            SELECT run_id, started_at, block_count, hold_count, clear_count
-            FROM FRAUDGUARD.ANALYTICS.pipeline_runs
-            WHERE status IN ('decided', 'reported')
-            ORDER BY started_at DESC
-            LIMIT %s
-            """,
-            (min(max(limit, 1), 100),),
-        )
-        return list(reversed(rows))
-    except SnowflakeNotConfigured as exc:
-        logger.warning("agent_risk_breakdown: Snowflake not configured: %s", exc)
-        return []
-    except Exception as exc:
-        logger.warning("agent_risk_breakdown: Snowflake query failed: %s", exc)
-        return []
-
-
-@app.get("/api/v1/agent/roi-ledger")
-async def agent_roi_ledger(limit: int = 20):
-    """ROI ledger entries written by the report-impact skill."""
-    try:
-        rows = sf_query(
-            """
-            SELECT run_id, dollars_blocked, dollars_held,
-                   analyst_minutes_saved, false_positive_rate, reported_at
-            FROM FRAUDGUARD.ANALYTICS.roi_ledger
-            ORDER BY reported_at ASC
-            LIMIT %s
-            """,
-            (min(max(limit, 1), 100),),
-        )
-        return rows
-    except SnowflakeNotConfigured as exc:
-        logger.warning("agent_roi_ledger: Snowflake not configured: %s", exc)
-        return []
-    except Exception as exc:
-        logger.warning("agent_roi_ledger: Snowflake query failed: %s", exc)
-        return []
