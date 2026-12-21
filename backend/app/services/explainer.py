@@ -14,38 +14,13 @@ import predict
 _EXPLAINER: shap.TreeExplainer | None = None
 _EXPLAINER_MODEL_ID: int | None = None
 
+# The legacy model's V1..V28 are not real signals at serving time (they are a
+# hash of merchant+location), so they get one honest, non-descriptive label.
 _FEATURE_LABELS = {
     "Time": "Transaction timing",
     "Amount": "Transaction amount",
-    "V1": "Cardholder behavior drift",
-    "V2": "Cardholder behavior drift",
-    "V3": "Device/session irregularity",
-    "V4": "Device/session irregularity",
-    "V5": "Transaction velocity spike",
-    "V6": "Transaction velocity spike",
-    "V7": "Geographic anomaly",
-    "V8": "Geographic anomaly",
-    "V9": "Merchant category shift",
-    "V10": "Merchant category shift",
-    "V11": "Temporal pattern outlier",
-    "V12": "Merchant/Location Inconsistency",
-    "V13": "Temporal pattern outlier",
-    "V14": "Merchant/Location Inconsistency",
-    "V15": "Channel mismatch",
-    "V16": "Channel mismatch",
-    "V17": "Spending profile deviation",
-    "V18": "Spending profile deviation",
-    "V19": "Location/merchant mismatch",
-    "V20": "Location/merchant mismatch",
-    "V21": "Sequence anomaly",
-    "V22": "Sequence anomaly",
-    "V23": "Residual fraud signal",
-    "V24": "Residual fraud signal",
-    "V25": "Behavioral outlier",
-    "V26": "Behavioral outlier",
-    "V27": "Composite fraud signature",
-    "V28": "Composite fraud signature",
 }
+_ANON_LABEL = "Merchant/location profile (anonymised)"
 
 
 def _get_model():
@@ -85,7 +60,7 @@ def build_prediction_input(
 
 
 def _resolve_feature_label(feature_name: str) -> str:
-    return _FEATURE_LABELS.get(feature_name, feature_name)
+    return _FEATURE_LABELS.get(feature_name, _ANON_LABEL)
 
 
 def _extract_shap_row(input_df: pd.DataFrame) -> np.ndarray:

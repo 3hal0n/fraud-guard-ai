@@ -171,7 +171,7 @@ def _apply_scaler(
     """Return (scaled_time, scaled_amount) using the loaded SCALER.
 
     Handles two common training configurations:
-      • n_features_in_ == 2  →  scaler was fit on [Time, Amount] only.
+      • n_features_in_ == 2  →  scaler was fit on [Amount, Time] only.
       • n_features_in_ == 30 →  scaler was fit on the full 30-feature vector;
                                  pass all 30 and extract scaled Time / Amount.
 
@@ -181,9 +181,15 @@ def _apply_scaler(
         n = getattr(SCALER, "n_features_in_", 2)
 
         if n == 2:
-            arr = np.array([[time_float, float(amount)]])
+            # The scaler was fit on ['Amount', 'Time'] (see ml/fraudguard.ipynb).
+            # Order the input by the scaler's own column names so training and
+            # serving can never drift apart again.
+            names = [str(c) for c in getattr(SCALER, "feature_names_in_", ["Amount", "Time"])]
+            values = {"Time": time_float, "Amount": float(amount)}
+            arr = np.array([[values[c] for c in names]])
             scaled = SCALER.transform(arr)
-            return float(scaled[0, 0]), float(scaled[0, 1])
+            out = dict(zip(names, scaled[0]))
+            return float(out["Time"]), float(out["Amount"])
 
         # n == 30: build full row and extract positions 0 (Time) and -1 (Amount)
         full_row = np.array([[time_float] + v_features.tolist() + [float(amount)]])
@@ -211,38 +217,34 @@ _HIGH_RISK_MERCHANTS = [
 ]
 
 
-def _heuristic_score(amount: float, merchant: str, location: str, time_str: str) -> int:
-    """Rule-based risk score (0-100) grounded in the actual input values.
-
-    Used as a floor so that obviously suspicious transactions are never
-    mis-classified as safe by the ML model.
-    """
-    score = 0
+def _heuristic_hits(amount: float, merchant: str, location: str, time_str: str) -> list[tuple[str, int]]:
+    """Return the (rule_name, points) pairs that fired for this input."""
+    hits: list[tuple[str, int]] = []
     loc = location.lower().strip()
     merch = merchant.lower().strip()
 
-    # ── Geographic risk ─────────────────────────────────────────────────────
     if any(kw in loc for kw in _HIGH_RISK_LOCATIONS):
-        score += 45
-
-    # ── Merchant / category risk ─────────────────────────────────────────────
+        hits.append(("high_risk_location_keyword", 45))
     if any(kw in merch for kw in _HIGH_RISK_MERCHANTS):
-        score += 25
+        hits.append(("high_risk_merchant_keyword", 25))
 
-    # ── Transaction amount ───────────────────────────────────────────────────
     if amount > 100_000:
-        score += 40
+        hits.append(("amount_over_100k", 40))
     elif amount > 10_000:
-        score += 25
+        hits.append(("amount_over_10k", 25))
     elif amount > 2_000:
-        score += 10
+        hits.append(("amount_over_2k", 10))
 
-    # ── Off-hours (midnight – 5 am local) ───────────────────────────────────
     t = time_to_seconds_since_midnight(time_str)
     if 0 <= t < 18_000:   # 0 – 5 h
-        score += 10
+        hits.append(("off_hours_0_to_5", 10))
+    return hits
 
-    return max(0, min(100, score))
+
+def _heuristic_score(amount: float, merchant: str, location: str, time_str: str) -> int:
+    """Rule-based risk score (0-100) grounded in the actual input values."""
+    total = sum(p for _, p in _heuristic_hits(amount, merchant, location, time_str))
+    return max(0, min(100, total))
 
 
 # ---------------------------------------------------------------------------
@@ -255,7 +257,21 @@ def predict_fraud(
     location: str = "",
     time_str: str = "",
 ) -> tuple[int, bool]:
-    """Run fraud inference for a single transaction.
+    """Run fraud inference; returns (risk_score, is_fraud). See predict_fraud_detail."""
+    detail = predict_fraud_detail(amount, merchant, location, time_str)
+    return detail["risk_score"], detail["is_fraud"]
+
+
+def predict_fraud_detail(
+    amount: float,
+    merchant: str,
+    location: str = "",
+    time_str: str = "",
+) -> dict:
+    """Run fraud inference for a single transaction and report each signal.
+
+    Returns {"risk_score", "is_fraud", "ml_score", "heuristic_score", "rule_hits"}.
+    ml_score is None when the model is unavailable.
 
     Parameters
     ----------
@@ -285,7 +301,13 @@ def predict_fraud(
 
     if MODEL is None or SCALER is None:
         risk_score = _heuristic_score(float(amount), merchant, location, time_str)
-        return risk_score, risk_score >= 50
+        return {
+            "risk_score": risk_score,
+            "is_fraud": risk_score >= 50,
+            "ml_score": None,
+            "heuristic_score": risk_score,
+            "rule_hits": [n for n, _ in _heuristic_hits(float(amount), merchant, location, time_str)],
+        }
 
     # 1. Convert time string → seconds since midnight (the "Time" column)
     time_float = time_to_seconds_since_midnight(time_str)
@@ -320,4 +342,10 @@ def predict_fraud(
         risk_score,
     )
 
-    return risk_score, is_fraud
+    return {
+        "risk_score": risk_score,
+        "is_fraud": is_fraud,
+        "ml_score": ml_score,
+        "heuristic_score": heuristic,
+        "rule_hits": [n for n, _ in _heuristic_hits(float(amount), merchant, location, time_str)],
+    }
