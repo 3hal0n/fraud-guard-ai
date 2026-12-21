@@ -1,20 +1,30 @@
 "use client";
 
 import { SignIn } from "@clerk/nextjs";
+import AuthShell from "@/components/auth/AuthShell";
+import { clerkAppearance } from "@/components/auth/clerkAppearance";
 
 export default function LoginPage() {
-  return (
-    <div className="min-h-screen bg-navy-950 flex items-center justify-center px-4 pt-24 pb-10">
-      <main className="w-full max-w-md">
-        <div className="mb-6 text-center">
-          <h1 className="text-2xl font-bold text-foreground">Sign in</h1>
-          <p className="text-sm text-slate-500">Access your FraudGuard dashboard</p>
-        </div>
+  const clerkEnabled = Boolean(process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY);
 
-        <div className="bg-navy-900/60 border border-slate-800 rounded-2xl p-6">
-          <SignIn routing="hash" afterSignInUrl="/dashboard" />
-        </div>
-      </main>
-    </div>
+  return (
+    <AuthShell
+      title="Sign in to your account"
+      switchPrompt="New to FraudGuard?"
+      switchLabel="Create account"
+      switchHref="/signup"
+    >
+      {clerkEnabled ? (
+        <SignIn
+          routing="hash"
+          afterSignInUrl="/dashboard"
+          appearance={clerkAppearance}
+        />
+      ) : (
+        <p className="text-sm text-slate-400">
+          Authentication is not configured in this environment (missing Clerk publishable key).
+        </p>
+      )}
+    </AuthShell>
   );
 }
