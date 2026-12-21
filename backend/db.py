@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 import hashlib
 import secrets
-from sqlalchemy import create_engine, Column, Integer, String, Numeric, DateTime, ForeignKey, func, Boolean
+from sqlalchemy import create_engine, Column, Integer, String, Numeric, DateTime, ForeignKey, func, Boolean, Text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, relationship
@@ -147,6 +147,61 @@ class RulesEngineSettings(Base):
     block_threshold = Column(Integer, nullable=False, default=70)
     block_on_location_mismatch = Column(Boolean, nullable=False, default=False)
     location_mismatch_min_score = Column(Integer, nullable=False, default=85)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class TransactionDetail(Base):
+    """Request context for a scored transaction (what the Investigator reads)."""
+    __tablename__ = "transaction_details"
+    __table_args__ = {"schema": DB_SCHEMA} if DB_SCHEMA else {}
+    tx_id = Column(
+        TX_ID_TYPE,
+        ForeignKey("transactions.id" if IS_SQLITE else "fraudguard.transactions.id", ondelete="CASCADE"),
+        primary_key=True,
+        index=True,
+    )
+    merchant = Column(String, nullable=True)
+    category = Column(String, nullable=True)
+    customer_ref = Column(String, nullable=True, index=True)
+    txn_time = Column(String, nullable=True)
+    ml_score = Column(Integer, nullable=True)
+    rule_hits = Column(Text, nullable=True)  # JSON list
+    status = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class Outcome(Base):
+    """Ground-truth label for a transaction, supplied by an analyst."""
+    __tablename__ = "outcomes"
+    __table_args__ = {"schema": DB_SCHEMA} if DB_SCHEMA else {}
+    tx_id = Column(
+        TX_ID_TYPE,
+        ForeignKey("transactions.id" if IS_SQLITE else "fraudguard.transactions.id", ondelete="CASCADE"),
+        primary_key=True,
+        index=True,
+    )
+    label = Column(String, nullable=False)  # "fraud" | "legit"
+    source = Column(String, nullable=False, default="analyst")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class CaseFile(Base):
+    """Investigator output for a held transaction."""
+    __tablename__ = "case_files"
+    __table_args__ = {"schema": DB_SCHEMA} if DB_SCHEMA else {}
+    tx_id = Column(
+        TX_ID_TYPE,
+        ForeignKey("transactions.id" if IS_SQLITE else "fraudguard.transactions.id", ondelete="CASCADE"),
+        primary_key=True,
+        index=True,
+    )
+    user_id = Column(String, nullable=False, index=True)
+    status = Column(String, nullable=False, default="pending")  # pending | ready | failed
+    recommendation = Column(String, nullable=True)
+    body = Column(Text, nullable=True)  # JSON case file
+    model = Column(String, nullable=True)
+    error = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
@@ -450,3 +505,96 @@ def update_rules_engine_settings(
     db.commit()
     db.refresh(row)
     return row
+
+
+# ---------------------------------------------------------------------------
+# Agentic AI: transaction details, outcomes, case files
+# ---------------------------------------------------------------------------
+
+def save_transaction_detail(
+    db,
+    tx_id: str,
+    merchant: str | None,
+    category: str | None,
+    customer_ref: str | None,
+    txn_time: str | None,
+    ml_score: int | None,
+    rule_hits: list[str] | None,
+    status: str | None,
+):
+    import json as _json
+    row = TransactionDetail(
+        tx_id=tx_id,
+        merchant=merchant,
+        category=category,
+        customer_ref=customer_ref,
+        txn_time=txn_time,
+        ml_score=ml_score,
+        rule_hits=_json.dumps(rule_hits or []),
+        status=status,
+    )
+    db.add(row)
+    db.commit()
+    return row
+
+
+def get_transaction_for_user(db, tx_id: str, user_id: str):
+    """Return the Transaction only if it belongs to user_id (tenant scoping)."""
+    return (
+        db.query(Transaction)
+        .filter(Transaction.id == tx_id, Transaction.user_id == user_id)
+        .first()
+    )
+
+
+def get_transaction_detail(db, tx_id: str):
+    return db.query(TransactionDetail).filter(TransactionDetail.tx_id == tx_id).first()
+
+
+def get_recent_transactions_for_user(db, user_id: str, limit: int = 50, customer_ref: str | None = None):
+    q = db.query(Transaction, TransactionDetail).outerjoin(
+        TransactionDetail, TransactionDetail.tx_id == Transaction.id
+    ).filter(Transaction.user_id == user_id)
+    if customer_ref:
+        q = q.filter(TransactionDetail.customer_ref == customer_ref)
+    return q.order_by(Transaction.created_at.desc()).limit(limit).all()
+
+
+def set_outcome(db, tx_id: str, label: str, source: str = "analyst"):
+    row = db.query(Outcome).filter(Outcome.tx_id == tx_id).first()
+    if row is None:
+        row = Outcome(tx_id=tx_id, label=label, source=source)
+    else:
+        row.label = label
+        row.source = source
+    db.add(row)
+    db.commit()
+    return row
+
+
+def get_outcome(db, tx_id: str):
+    return db.query(Outcome).filter(Outcome.tx_id == tx_id).first()
+
+
+def get_case_file(db, tx_id: str):
+    return db.query(CaseFile).filter(CaseFile.tx_id == tx_id).first()
+
+
+def upsert_case_file(db, tx_id: str, user_id: str, **fields):
+    row = get_case_file(db, tx_id)
+    if row is None:
+        row = CaseFile(tx_id=tx_id, user_id=user_id, created_at=datetime.utcnow())
+    for k, v in fields.items():
+        setattr(row, k, v)
+    db.add(row)
+    db.commit()
+    return row
+
+
+def count_case_files_today(db, user_id: str) -> int:
+    start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    return (
+        db.query(CaseFile)
+        .filter(CaseFile.user_id == user_id, CaseFile.created_at >= start)
+        .count()
+    )
