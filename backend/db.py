@@ -725,3 +725,10 @@ def count_agent_customers_last_hour(db, user_id: str, agent_id: str) -> int:
         .all()
     )
     return len([r for r in rows if r[0]])
+
+
+def list_sparring_user_ids(db) -> list[str]:
+    """Tenants that have run the Sparring Loop before (holes or proposals on record)."""
+    ids = {r[0] for r in db.query(Hole.user_id).distinct().all()}
+    ids |= {r[0] for r in db.query(RuleProposal.user_id).distinct().all()}
+    return sorted(ids)

@@ -283,3 +283,34 @@ def run_sparring(db, user_id: str, review_threshold: int = 30, use_llm: bool = T
     proposals = propose_fixes(holes, evidence, rules, review_threshold, benign, llm_rules)
     dbmod.replace_sparring_results(db, user_id, holes, proposals)
     return {"holes": len(holes), "proposals": len(proposals), "attempts": attempts, "seeds": len(seeds)}
+
+
+def run_nightly(session_factory) -> dict:
+    """Re-run sparring for every tenant that has used it before (no LLM). Never raises."""
+    import db as dbmod
+
+    session = session_factory()
+    summary = {"tenants": 0, "failed": 0}
+    try:
+        for user_id in dbmod.list_sparring_user_ids(session):
+            summary["tenants"] += 1
+            try:
+                user = dbmod.get_user(session, user_id)
+                if user is None or (user.plan or "FREE").upper() != "PRO":
+                    continue
+                row = (
+                    session.query(dbmod.RulesEngineSettings)
+                    .filter(dbmod.RulesEngineSettings.user_id == user_id)
+                    .first()
+                )
+                review = int(row.review_threshold) if row else 30
+                run_sparring(session, user_id, review_threshold=review, use_llm=False)
+            except Exception as exc:
+                session.rollback()
+                summary["failed"] += 1
+                logger.warning("Nightly sparring failed for %s: %s", user_id, exc)
+    except Exception as exc:
+        logger.warning("Nightly sparring aborted: %s", exc)
+    finally:
+        session.close()
+    return summary
