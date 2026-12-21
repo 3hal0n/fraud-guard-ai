@@ -112,6 +112,13 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("Failed to start background jobs")
 
+    if os.environ.get("SPARRING_NIGHTLY") == "1":
+        try:
+            _schedule_nightly_sparring()
+            logger.info("Scheduled nightly Sparring Loop run")
+        except Exception:
+            logger.exception("Failed to schedule nightly sparring")
+
     yield  # <- server is live and handling requests
 
     # ---- shutdown (nothing to tear down currently) ----
@@ -583,6 +590,26 @@ def _schedule_daily_reset():
     # initial schedule to next midnight UTC
     initial = _seconds_until_next_utc_midnight()
     t0 = threading.Timer(initial, _reset_and_reschedule)
+    t0.daemon = True
+    t0.start()
+
+
+def _schedule_nightly_sparring():
+    """Opt-in (SPARRING_NIGHTLY=1): re-attack every tenant that has used Sparring, once a day."""
+    import threading
+
+    from app.sparring.engine import run_nightly
+
+    def _run_and_reschedule():
+        try:
+            logger.info("nightly sparring: %s", run_nightly(SessionLocal))
+        except Exception:
+            logger.exception("nightly sparring crashed")
+        t = threading.Timer(24 * 3600, _run_and_reschedule)
+        t.daemon = True
+        t.start()
+
+    t0 = threading.Timer(_seconds_until_next_utc_midnight() + 600, _run_and_reschedule)  # 00:10 UTC
     t0.daemon = True
     t0.start()
 
