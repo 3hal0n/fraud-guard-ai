@@ -215,7 +215,7 @@ export default function DocsPage() {
             <H2 id="sparring">Sparring Loop</H2>
             <p className={p}>
               Most products learn about a blind spot from chargebacks weeks later. Sparring looks for yours on demand or nightly
-              (Pro). It attacks only your own tenant's configuration, in a sandbox, with known-fraud patterns; nothing is sent to a payment processor.
+              (Pro). It attacks only your own tenant&apos;s configuration, in a sandbox, with known-fraud patterns; nothing is sent to a payment processor.
             </p>
             <ol className="mt-4 max-w-3xl list-decimal space-y-1.5 pl-5 text-[15px] text-slate-400">
               <li><strong className="text-slate-200">Attacker.</strong> A fixed library changes how a known fraud is presented: misspelling merchant and location, moving it out of off-hours, capping the amount, splitting it into several payments. An LLM can propose extra parameter sets, but only inside bounded parameters.</li>
