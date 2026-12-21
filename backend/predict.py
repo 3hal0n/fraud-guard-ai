@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -38,6 +39,11 @@ FEATURE_COLUMNS: list[str] = ["Time"] + [f"V{i}" for i in range(1, 29)] + ["Amou
 MODEL = None   # XGBoost (or any sklearn-compatible) classifier
 SCALER = None  # sklearn StandardScaler (or similar)
 _LOAD_ATTEMPTED = False
+
+# v2 (Sparkov-trained, named features, calibrated). Optional: legacy is used if absent
+# or if FRAUD_MODEL_VERSION=legacy.
+V2_BOOSTER = None
+V2_CALIBRATOR = None
 
 
 def _extract_fraud_probability(model, probabilities: np.ndarray) -> float:
@@ -93,11 +99,63 @@ def load_models() -> None:
     MODEL = joblib.load(model_path)
     SCALER = joblib.load(scaler_path)
 
+    _load_v2(base)
+
     logger.info(
         "ML artefacts loaded — model: %s | scaler n_features_in_: %s",
         type(MODEL).__name__,
         getattr(SCALER, "n_features_in_", "unknown"),
     )
+
+
+def _load_v2(base: Path) -> None:
+    """Best-effort load of the v2 artefacts; any problem leaves legacy in charge."""
+    global V2_BOOSTER, V2_CALIBRATOR
+    V2_BOOSTER = V2_CALIBRATOR = None
+    if os.environ.get("FRAUD_MODEL_VERSION", "v2").lower() == "legacy":
+        return
+    model_path, cal_path, cats_path = (
+        base / "fraud_model_v2.json", base / "calibrator.pkl", base / "categories.json",
+    )
+    if not (model_path.exists() and cal_path.exists() and cats_path.exists()):
+        return
+    try:
+        import json
+
+        import joblib
+        import xgboost as xgb
+
+        from app.services import features as F
+
+        booster = xgb.Booster()
+        booster.load_model(str(model_path))
+        V2_CALIBRATOR = joblib.load(cal_path)
+        V2_BOOSTER = booster
+        F.set_category_codes(json.loads(cats_path.read_text()).keys())
+        logger.info("v2 model loaded")
+    except Exception as exc:
+        V2_BOOSTER = V2_CALIBRATOR = None
+        logger.warning("v2 model unavailable, using legacy: %s", exc)
+
+
+def v2_active() -> bool:
+    return V2_BOOSTER is not None and V2_CALIBRATOR is not None
+
+
+def v2_feature_frame(amount: float, merchant: str, category: str, time_str: str, history: list[dict] | None):
+    from app.services import features as F
+
+    txn = {"amount": float(amount), "ts": F.parse_ts(time_str), "merchant": merchant, "category": category}
+    feats = F.build_features(txn, history)
+    return pd.DataFrame([F.to_row(feats)], columns=F.FEATURE_NAMES)
+
+
+def _score_v2(frame: pd.DataFrame) -> int:
+    import xgboost as xgb
+
+    raw = float(V2_BOOSTER.predict(xgb.DMatrix(frame, feature_names=list(frame.columns)))[0])
+    calibrated = float(V2_CALIBRATOR.predict([raw])[0])
+    return max(0, min(100, round(calibrated * 100)))
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +325,8 @@ def predict_fraud_detail(
     merchant: str,
     location: str = "",
     time_str: str = "",
+    category: str = "",
+    history: list[dict] | None = None,
 ) -> dict:
     """Run fraud inference for a single transaction and report each signal.
 
@@ -308,6 +368,22 @@ def predict_fraud_detail(
             "heuristic_score": risk_score,
             "rule_hits": [n for n, _ in _heuristic_hits(float(amount), merchant, location, time_str)],
         }
+
+    if v2_active():
+        try:
+            ml_score = _score_v2(v2_feature_frame(amount, merchant, category or "", time_str, history))
+            heuristic = _heuristic_score(float(amount), merchant, location, time_str)
+            risk_score = max(ml_score, heuristic)
+            return {
+                "risk_score": risk_score,
+                "is_fraud": risk_score >= 50,
+                "ml_score": ml_score,
+                "heuristic_score": heuristic,
+                "rule_hits": [n for n, _ in _heuristic_hits(float(amount), merchant, location, time_str)],
+                "model": "v2",
+            }
+        except Exception as exc:
+            logger.warning("v2 scoring failed, falling back to legacy: %s", exc)
 
     # 1. Convert time string → seconds since midnight (the "Time" column)
     time_float = time_to_seconds_since_midnight(time_str)
