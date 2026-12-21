@@ -258,10 +258,22 @@ def _score(ctx: TxContext, amount: float, time_str: str, location: str) -> dict:
     import predict
     from app.services.explainer import build_prediction_input, get_prediction_explanation
 
-    detail = predict.predict_fraud_detail(amount, ctx.merchant, location, time_str)
+    history: list[dict] = []
+    if ctx.customer_ref:
+        import db as dbmod
+
+        history = dbmod.get_customer_history_rows(
+            ctx.db, ctx.user_id, ctx.customer_ref, exclude_tx_id=str(ctx.tx.id)
+        )
+    category = (ctx.detail.category if ctx.detail else "") or ""
+    detail = predict.predict_fraud_detail(
+        amount, ctx.merchant, location, time_str, category=category, history=history
+    )
     factors: list[dict] = []
     try:
-        frame = build_prediction_input(amount, ctx.merchant, location, time_str)
+        frame = build_prediction_input(
+            amount, ctx.merchant, location, time_str, category=category, history=history
+        )
         factors = get_prediction_explanation(frame, risk_score=detail["risk_score"])
     except Exception as exc:  # explainer is best-effort
         logger.warning("Investigator explanation unavailable: %s", exc)
