@@ -46,6 +46,13 @@ def _load_local_env(env_path: str = None):
 _load_local_env()
 
 DATABASE_URL = os.environ.get("DATABASE_URL") or os.environ.get("SUPABASE_DB_URL")
+if DATABASE_URL:
+    # SQLAlchemy 2.1+ maps bare "postgresql://" to psycopg v3, but we ship
+    # psycopg2-binary; pin the driver explicitly (also fixes "postgres://").
+    if DATABASE_URL.startswith("postgres://"):
+        DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
+    if DATABASE_URL.startswith("postgresql://"):
+        DATABASE_URL = "postgresql+psycopg2://" + DATABASE_URL[len("postgresql://"):]
 if not DATABASE_URL:
     # leave engine None; caller should handle missing config
     engine = None
