@@ -15,7 +15,7 @@ Safety properties enforced in code, not in the prompt:
   * any failure leaves no case file result (status "failed") - the LLM is never
     a dependency of getting a decision
 
-httpx is imported lazily (like Stripe/Snowflake) so the app boots without it.
+httpx is imported lazily (like Stripe) so the app boots without it.
 """
 
 from __future__ import annotations
