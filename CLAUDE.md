@@ -6,16 +6,13 @@ built*, not what it does.
 
 ## Repo shape
 
-Monorepo, three independently-deployed pieces:
+Monorepo: two independently-deployed pieces plus offline ML tooling:
 
 - `backend/` — FastAPI + SQLAlchemy/Postgres + XGBoost/SHAP. Deployed on
   Render (see `Readme.md`) or via `backend/Dockerfile` to Cloud Run.
 - `frontend/` — Next.js 16 (App Router), TypeScript, Tailwind v4. Deployed
   on Vercel.
-- `coco/` — Snowflake CoCo CLI (Cortex Code) agent pipeline: skills, SQL
-  DDL, and the autonomous Ingest → Reason → Decide → Act → Learn workflow.
-  This runs through `cortex`, entirely independent of the backend/frontend
-  request cycle — see `coco/README.md` before touching anything in here.
+- `ml/` — offline training (`ml/train.py`, Sparkov data in git-ignored `ml/data/`).
 
 ## Backend conventions (`backend/`)
 
@@ -23,13 +20,14 @@ Monorepo, three independently-deployed pieces:
   `backend/main.py`, no `APIRouter` split. Follow that when adding routes;
   don't introduce a router module for one new endpoint.
 - **Graceful degradation over 500s for reads.** Endpoints like
-  `get_transactions`, `get_telemetry`, and the `agent_*` routes catch DB/
+  `get_transactions`, `get_telemetry`, and the Sparring/case-file reads catch DB/
   external-service errors and return an empty list / safe default with a
   `logger.warning`, not a 500 — the frontend is built to render an empty
   state, not a global error boundary. Writes (`/analyze`, webhooks) still
   raise `HTTPException`.
-- **Lazy-import optional integrations.** Stripe (`_get_stripe_client`) and
-  Snowflake (`app/services/snowflake_client.py`) are imported inside a
+- **Lazy-import optional integrations.** Stripe (`_get_stripe_client`), httpx
+  (Groq calls in `app/services/investigator.py`) and xgboost/joblib v2 loading
+  are imported inside a
   function, not at module top level, so the app still boots and the test
   suite still collects when those packages/credentials aren't configured.
   Follow this pattern for any new external service.
@@ -68,32 +66,38 @@ Monorepo, three independently-deployed pieces:
   status colors (cyan/amber/red here) are for *state* (cleared/held/
   blocked), never reused for arbitrary categorical series.
 
-## The CoCo pipeline (`coco/`)
+## Agentic AI (see `docs/AgenticAI.md`)
 
-The Snowflake CoCo CLI pipeline is a **separate system from the FastAPI
-backend**, not a feature inside it. It's driven by a human or a scheduled
-job running `cortex`, reads/writes its own Snowflake tables
-(`coco/sql/001_schema.sql`), and only touches the backend to (a) reuse the
-existing `/api/v1/analyze` scorer instead of reimplementing it, and (b)
-POST to `/api/v1/agent/alert` for notifications. The backend's
-`agent_*` GET endpoints (`/api/v1/agent/runs`, `/risk-breakdown`,
-`/roi-ledger`) are read-only views over those Snowflake tables for
-`frontend/src/app/dashboard/agent-workflow`. **Never** add code that shells
-out to `cortex` from inside a FastAPI request handler — see
-`coco/README.md` for why.
+- **Scoring** (`predict.py`): v2 model (named features from
+  `app/services/features.py`, calibrated) is used when its artifacts exist in
+  `ml-models/`; legacy model + keyword rules are the fallback
+  (`FRAUD_MODEL_VERSION=legacy` forces it). Features must only be built by
+  `features.build_features` so training and serving cannot drift.
+- **Investigator** (`app/services/investigator.py`): Groq LLM, read-only tools
+  scoped to one transaction and tenant, schema-validated output, every claim
+  must cite a real tool call. Runs in a background task, never in `/analyze`.
+  Merchant/location text is untrusted data.
+- **Sparring Loop** (`app/sparring/`): attack library -> referee (plain code)
+  -> defender candidates -> backtest -> human approval. Rules are a closed DSL
+  (`rules_dsl.py`) and can only raise a score. Never let an LLM output execute.
+- **Agent payments** (`app/services/agent_commerce.py`): `initiator` mandate
+  checks that only raise scores.
+- New tables are created by `create_tables()` at startup and mirrored in
+  alembic (`0005`, `0006`).
 
 ## Commands
 
 ```bash
 # backend
-cd backend && pytest -q
+cd backend && pytest -q          # use backend/.venv
 cd backend && uvicorn main:app --reload
+
+# train v2 (needs Sparkov CSVs in ml/data/)
+python ml/train.py --train ml/data/fraudTrain.csv --test ml/data/fraudTest.csv --max-rows 300000
 
 # frontend
 cd frontend && npm run lint
 cd frontend && npx tsc --noEmit
 cd frontend && npm run dev
 
-# coco pipeline (requires a configured Snowflake connection)
-cortex   # then: $fraud-audit-pipeline audit scripts/fraud_test.csv
 ```
