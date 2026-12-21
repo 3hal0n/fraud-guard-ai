@@ -123,7 +123,7 @@ Tools, all read-only and scoped to the tenant:
 
 - `get_customer_history(customer_ref, window)`
 - `get_merchant_stats(merchant_id, window)`
-- `find_similar_cases(txn_id, k)` (pgvector locally; the existing Cortex Search service in `coco/`)
+- `find_similar_cases(txn_id, k)` (needs pgvector; not available on Render free, so not implemented)
 - `get_model_explanation(txn_id)`
 - `run_counterfactual(txn_id, changes)` re-scores with a field changed, e.g. "what if this were at 2 pm?"
 
@@ -187,11 +187,10 @@ As AP2 and Visa TAP traffic grows, add `initiator` context to `/api/v1/analyze` 
 | Feature builder | `backend/app/services/features.py` (new) | One function used by training and serving, to prevent the class of bug in section 1.1 |
 | Training | `ml/train.py` (new) | Replaces the Colab notebook as the source of truth; emits model JSON, calibration and a metrics report |
 | Scorer | `backend/predict.py` | Same public signature, loads once in `lifespan` as today |
-| Investigator | `backend/app/services/investigator.py` (new) | Provider SDK lazy-imported, like Stripe and Snowflake; routes stay in `main.py` |
+| Investigator | `backend/app/services/investigator.py` (new) | Provider call lazy-imported, like Stripe; routes stay in `main.py` |
 | Agent runs | separate worker process | Never inside a request handler. Reads holds from Postgres, writes case files back. |
 | Sparring Loop | `backend/app/sparring/` + scheduled job | Offline. Calls the scorer in-process against a copy of tenant rules. |
 | Tables | `backend/db.py` | `case_files`, `outcomes`, `holes`, `rule_proposals` |
-| Snowflake path | `coco/` | Stays separate. It can consume the same case-file schema for batch audits. |
 | UI | `frontend/src/app/dashboard/` | Case file panel on a held transaction; a new Sparring page. API calls go through `lib/api.ts`. |
 
 ## 5. Phased plan
