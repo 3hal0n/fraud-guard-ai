@@ -467,3 +467,60 @@ export async function recordOutcome(
     body: JSON.stringify({ user_id: userId, label }),
   });
 }
+
+
+// ── Sparring Loop ────────────────────────────────────────────────────────────
+
+export interface SparringHole {
+  id: number;
+  key: string;
+  title: string;
+  attempts: number;
+  bypasses: number;
+  exposure: number;
+  example: Array<Record<string, string | number>> | null;
+}
+
+export interface SparringProposal {
+  id: number;
+  hole_key: string;
+  description: string;
+  status: "proposed" | "approved" | "shadow" | "rejected";
+  rule: Record<string, unknown>;
+  backtest: {
+    closed: number;
+    of: number;
+    extra_holds: number;
+    benign_total: number;
+    extra_hold_rate: number;
+  } | null;
+}
+
+export interface SparringState {
+  holes: SparringHole[];
+  proposals: SparringProposal[];
+}
+
+/** GET /api/v1/sparring/:id */
+export async function getSparringState(userId: string): Promise<SparringState> {
+  return request<SparringState>(`/api/v1/sparring/${encodeURIComponent(userId)}`);
+}
+
+/** POST /api/v1/sparring/run */
+export async function runSparring(
+  userId: string
+): Promise<{ holes: number; proposals: number; attempts: number; seeds: number }> {
+  return request(`/api/v1/sparring/run?user_id=${encodeURIComponent(userId)}`, { method: "POST" });
+}
+
+/** POST /api/v1/sparring/proposals/:id/decision */
+export async function decideSparringProposal(
+  userId: string,
+  proposalId: number,
+  decision: "approve" | "reject" | "shadow"
+): Promise<{ id: number; status: string }> {
+  return request(`/api/v1/sparring/proposals/${proposalId}/decision`, {
+    method: "POST",
+    body: JSON.stringify({ user_id: userId, decision }),
+  });
+}
