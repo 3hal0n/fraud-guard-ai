@@ -29,6 +29,10 @@ def get_url():
             "DATABASE_URL environment variable is not set. "
             "Export it or add it to backend/.env before running migrations."
         )
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        url = "postgresql+psycopg2://" + url[len("postgresql://"):]
     return url
 
 # other values from the config, defined by the needs of env.py,
