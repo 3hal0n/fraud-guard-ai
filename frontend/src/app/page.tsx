@@ -5,6 +5,7 @@ import HowItWorks from "@/components/HowItWorks";
 import FAQ from "@/components/FAQ";
 import Hero from "@/components/marketing/Hero";
 import {
+  Agents,
   Capabilities,
   Demo,
   Pricing,
@@ -20,6 +21,7 @@ export default function LandingPage() {
         <Hero />
         <StackStrip />
         <Capabilities />
+        <Agents />
         <Stats />
         <HowItWorks />
         <Demo />
