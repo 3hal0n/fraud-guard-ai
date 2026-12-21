@@ -598,3 +598,24 @@ def count_case_files_today(db, user_id: str) -> int:
         .filter(CaseFile.user_id == user_id, CaseFile.created_at >= start)
         .count()
     )
+
+
+def get_customer_history_rows(
+    db, user_id: str, customer_ref: str, limit: int = 200, exclude_tx_id: str | None = None
+) -> list[dict]:
+    """Prior transactions for one customer in the shape features.build_features expects."""
+    from app.services.features import parse_ts
+
+    rows = get_recent_transactions_for_user(db, user_id, limit=limit, customer_ref=customer_ref)
+    out = []
+    for tx, detail in rows:
+        if exclude_tx_id and str(tx.id) == str(exclude_tx_id):
+            continue
+        created = tx.created_at.replace(tzinfo=None) if tx.created_at else None
+        out.append({
+            "amount": float(tx.amount),
+            "ts": parse_ts(detail.txn_time if detail else None, created),
+            "merchant": detail.merchant if detail else None,
+            "category": detail.category if detail else None,
+        })
+    return out

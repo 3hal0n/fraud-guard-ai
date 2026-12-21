@@ -20,6 +20,7 @@ from db import (
     increment_usage,
     save_transaction,
     save_transaction_detail,
+    get_customer_history_rows,
     get_transaction_for_user,
     get_transaction_detail,
     set_outcome,
@@ -1064,11 +1065,21 @@ async def analyze(
                 db_ok = False
 
         # ── Inference ───────────────────────────────────────────────────────
+        history: list[dict] = []
+        if db_ok and user_id and transaction.customer_ref:
+            try:
+                history = get_customer_history_rows(db, user_id, transaction.customer_ref)
+            except Exception as hist_exc:
+                db.rollback()
+                logger.warning("Customer history unavailable; scoring without it: %s", hist_exc)
+
         detail = predict_fraud_detail(
             amount=transaction.amount,
             merchant=transaction.merchant,
             location=transaction.location or "",
             time_str=transaction.time or "",
+            category=transaction.category or "",
+            history=history,
         )
         score, is_fraud = detail["risk_score"], detail["is_fraud"]
 
@@ -1106,6 +1117,8 @@ async def analyze(
                 merchant=transaction.merchant,
                 location=transaction.location or "",
                 time_str=transaction.time or "",
+                category=transaction.category or "",
+                history=history,
             )
             risk_factors = get_prediction_explanation(explanation_input, risk_score=score)
         except Exception as explainer_exc:

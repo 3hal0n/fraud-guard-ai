@@ -36,3 +36,27 @@ def test_detail_reports_rule_hits(loaded):
     assert d["risk_score"] >= 70
     assert "high_risk_location_keyword" in d["rule_hits"]
     assert d["heuristic_score"] >= 80
+
+
+def test_v2_scores_and_explains_with_real_feature_names(loaded):
+    if not loaded.v2_active():
+        pytest.skip("v2 artefacts not present")
+    from app.services.explainer import build_prediction_input, get_prediction_explanation
+
+    calm = loaded.predict_fraud_detail(40, "Shop", "London", "2026-03-22 14:00", category="grocery_pos")
+    assert calm["model"] == "v2" and calm["ml_score"] <= 30
+    frame = build_prediction_input(40, "Shop", "London", "2026-03-22 14:00", category="grocery_pos")
+    names = {f["feature"] for f in get_prediction_explanation(frame, risk_score=calm["risk_score"])}
+    assert not any(n.startswith("V") and n[1:].isdigit() for n in names)
+    assert "Merchant/location profile (anonymised)" not in names
+
+
+def test_legacy_override_env(monkeypatch):
+    monkeypatch.setenv("FRAUD_MODEL_VERSION", "legacy")
+    predict.load_models()
+    try:
+        assert not predict.v2_active()
+        assert "model" not in predict.predict_fraud_detail(40, "Shop", "London", "2026-03-22 14:00")
+    finally:
+        monkeypatch.delenv("FRAUD_MODEL_VERSION")
+        predict.load_models()
