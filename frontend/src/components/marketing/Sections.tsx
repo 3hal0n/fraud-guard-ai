@@ -166,6 +166,44 @@ export function Capabilities() {
             <Shot src="/marketing/tour-bulk.png" alt="Bulk CSV Audit upload screen with processed and invalid row counts" />
           </BentoCard>
 
+          <BentoCard title="An AI investigator writes a cited case file for held payments" href="/docs#investigator" className="md:col-span-1 lg:col-span-3">
+            <div className="relative flex h-full min-h-60 items-center px-5 pb-7 sm:px-6">
+              <div className={`${panel} w-full p-5`}>
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-400">Case file</span>
+                  <span className="rounded-full border border-white/10 px-2 py-0.5 text-[10px] text-slate-300">Suggests: review</span>
+                </div>
+                <p className="mt-3 text-[13px] leading-relaxed text-slate-200">Third card-not-present payment in six minutes, first ever outside the home country.</p>
+                <ul className="mt-3 space-y-1.5 font-mono text-[11px] text-slate-400">
+                  <li>3 payments in 6 min <span className="text-cyan-400">[get_customer_history · c1]</span></li>
+                  <li>Off-hours rule fired <span className="text-cyan-400">[get_model_explanation · c2]</span></li>
+                </ul>
+                <p className="mt-3 border-t border-white/10 pt-3 text-[11px] text-slate-500">Against: amount is within the customer&apos;s normal range.</p>
+              </div>
+            </div>
+          </BentoCard>
+
+          <BentoCard title="Sparring attacks your own rules and proposes backtested fixes" href="/docs#sparring" className="md:col-span-1 lg:col-span-3">
+            <div className="relative flex h-full min-h-60 items-center px-5 pb-7 sm:px-6">
+              <div className={`${panel} w-full p-5`}>
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-400">Hole found</span>
+                  <span className="rounded-full border border-red-400/30 bg-red-400/10 px-2 py-0.5 text-[10px] text-red-300">Open</span>
+                </div>
+                <p className="mt-3 text-[13px] leading-relaxed text-slate-200">Misspelled merchants (<span className="font-mono text-slate-400">Cryp7o</span>) slip past keyword rules.</p>
+                <div className="mt-3 space-y-2 font-mono text-[11px]">
+                  <div className="rounded-lg bg-white/5 px-3 py-2 text-slate-300"><span className="text-cyan-400">fix</span> decode obfuscated text first</div>
+                  <div className="rounded-lg bg-cyan-400/10 px-3 py-2 text-cyan-300">closes 5/5 · holds 0.0% of good traffic</div>
+                </div>
+                <div className="mt-3 flex gap-2 text-[11px]">
+                  <span className="rounded-md border border-cyan-400/30 px-2 py-1 text-cyan-300">Approve</span>
+                  <span className="rounded-md border border-white/10 px-2 py-1 text-slate-300">Shadow</span>
+                  <span className="rounded-md border border-white/10 px-2 py-1 text-slate-300">Reject</span>
+                </div>
+              </div>
+            </div>
+          </BentoCard>
+
           <BentoCard title="Give your risk team one dashboard for all of it" href="/signup" className="md:col-span-2 lg:col-span-6">
             <div className="relative px-5 pt-1 sm:px-12 lg:px-28">
               <div className="relative aspect-[1907/760] overflow-hidden rounded-t-xl border border-b-0 border-white/10 shadow-[0_18px_50px_rgba(0,0,0,0.6)]">
@@ -174,6 +212,65 @@ export function Capabilities() {
             </div>
           </BentoCard>
         </div>
+      </Frame>
+    </section>
+  );
+}
+
+const agentItems = [
+  {
+    id: "investigator",
+    title: "Investigator",
+    body: "For payments held for review, an LLM agent runs read-only checks (customer history, merchant stats, model explanation, what-if re-scoring) and writes a case file. Every claim must cite a tool call that really ran, and it must list what argues against its own recommendation. It only advises.",
+    tag: "Advisory, never decides",
+  },
+  {
+    id: "sparring",
+    title: "Sparring Loop",
+    body: "On demand or nightly, we attack your own configuration with known-fraud patterns: misspelled names, off-hours shifts, split payments. Plain code replays every bypass, proposes a fix in a closed rule format, and backtests it on good traffic. You approve, shadow or reject.",
+    tag: "You approve every rule",
+  },
+  {
+    id: "agent-payments",
+    title: "Agent payments",
+    body: "When an AI agent buys on someone's behalf, send its mandate with the payment. We flag spend over the limit, merchants outside the mandate, expired mandates and one agent fanning out across many customers.",
+    tag: "Mandate-aware scoring",
+  },
+];
+
+export function Agents() {
+  return (
+    <section id="agents" className={`scroll-mt-20 ${section}`}>
+      <Frame className="py-20 sm:py-28">
+        <Heading
+          lead="Agents that work for your risk team."
+          rest="The scoring path stays a fast model. Language models only investigate the uncertain cases and probe your rules, and a person makes every call."
+        />
+        <div className="mt-10 grid gap-3 sm:mt-14 md:grid-cols-3">
+          {agentItems.map((a) => (
+            <motion.div key={a.id} {...reveal} className="flex flex-col rounded-xl border border-white/[0.08] bg-[#0A0A0A] p-6 sm:p-7">
+              <span className="w-fit rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-1 text-xs font-medium text-cyan-300">{a.tag}</span>
+              <h3 className="mt-5 text-lg font-medium text-white">{a.title}</h3>
+              <p className="mt-3 flex-1 text-sm leading-relaxed text-slate-400">{a.body}</p>
+              <Link href={`/docs#${a.id}`} className="group mt-6 inline-flex items-center gap-1 text-sm font-medium text-cyan-400 hover:text-cyan-300">
+                How it works <Chevron className="h-3.5 w-3.5" />
+              </Link>
+            </motion.div>
+          ))}
+        </div>
+
+        <dl className="mt-10 grid gap-6 border-t border-white/[0.08] pt-8 sm:grid-cols-3">
+          {[
+            ["0.785 vs 0.006", "PR-AUC of the new model vs the previous pipeline, same 60,000-row test sample"],
+            ["90% recall", "of fraud caught while reviewing 1% of traffic, on the same sample"],
+            ["Simulated data", "Measured on the Sparkov benchmark. These are pipeline results, not a real-world catch-rate claim."],
+          ].map(([v, l]) => (
+            <div key={v} className="flex flex-col-reverse justify-end gap-1.5">
+              <dt className="max-w-[40ch] text-sm leading-relaxed text-slate-400">{l}</dt>
+              <dd className="text-xl font-medium tabular-nums text-white">{v}</dd>
+            </div>
+          ))}
+        </dl>
       </Frame>
     </section>
   );
