@@ -53,6 +53,10 @@ Configure your local environment (`.env`):
 DATABASE_URL=postgresql://user:pass@localhost:5432/postgres
 STRIPE_SECRET_KEY=sk_test_...
 STRIPE_WEBHOOK_SECRET=whsec_...
+# Optional: AI Investigator (free key at console.groq.com). Without it the feature reports "not configured".
+GROQ_API_KEY=gsk_...
+GROQ_MODEL=llama-3.3-70b-versatile
+INVESTIGATIONS_PER_DAY=20
 ```
 
 Run the database migrations and start the server:
