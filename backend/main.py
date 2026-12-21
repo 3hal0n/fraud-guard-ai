@@ -4,6 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from predict import predict_fraud, predict_fraud_detail, load_models
 from app.services.explainer import build_prediction_input, get_prediction_explanation
+from app.services.agent_commerce import Initiator, evaluate as evaluate_initiator
 from app.services.snowflake_client import query as sf_query, SnowflakeNotConfigured
 import uuid
 import os
@@ -28,6 +29,7 @@ from db import (
     get_case_file,
     upsert_case_file,
     count_case_files_today,
+    count_agent_customers_last_hour,
     list_holes,
     list_rule_proposals,
     decide_rule_proposal,
@@ -63,6 +65,7 @@ class TransactionRequest(BaseModel):
     time: str | None = None          # e.g. "2026-02-26 13:13"
     user_id: str | None = None
     customer_ref: str | None = None  # integrator-supplied hashed customer id
+    initiator: Initiator | None = None  # set when an AI agent made the payment
 
 
 class CheckoutSessionRequest(BaseModel):
@@ -1199,6 +1202,34 @@ async def analyze(
             except Exception as rule_exc:
                 logger.warning("Tenant rules skipped: %s", rule_exc)
 
+        mandate_flags: list[str] = []
+        if transaction.initiator is not None and transaction.initiator.type == "agent":
+            try:
+                from app.services.features import parse_ts as _parse_ts
+
+                agent_customers = 0
+                if db_ok and user_id and transaction.initiator.agent_id:
+                    try:
+                        agent_customers = count_agent_customers_last_hour(db, user_id, transaction.initiator.agent_id)
+                        if transaction.customer_ref:
+                            agent_customers += 1  # include this payment's customer
+                    except Exception as agent_exc:
+                        db.rollback()
+                        logger.warning("Agent velocity unavailable: %s", agent_exc)
+                floor, mandate_flags = evaluate_initiator(
+                    transaction.initiator,
+                    amount=transaction.amount,
+                    merchant=transaction.merchant,
+                    ts=_parse_ts(transaction.time),
+                    customers_last_hour=agent_customers,
+                )
+                if floor > score:
+                    score = floor
+                    is_fraud = score >= 50
+                detail["rule_hits"] = list(detail["rule_hits"]) + mandate_flags
+            except Exception as mandate_exc:
+                logger.warning("Mandate evaluation skipped: %s", mandate_exc)
+
         rules = _default_rules_engine_settings()
         if user and (user.plan or "FREE").upper() == "PRO":
             try:
@@ -1254,6 +1285,8 @@ async def analyze(
                     detail["ml_score"],
                     detail["rule_hits"],
                     status,
+                    transaction.initiator.type if transaction.initiator else None,
+                    transaction.initiator.agent_id if transaction.initiator else None,
                 )
             except Exception as detail_exc:
                 db.rollback()
@@ -1270,6 +1303,7 @@ async def analyze(
             "ml_score": detail["ml_score"],
             "rule_hits": detail["rule_hits"],
             "shadow_rule_hits": shadow_hits,
+            "mandate_flags": mandate_flags,
         }
     except HTTPException:
         raise
